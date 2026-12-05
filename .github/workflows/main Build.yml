@@ -22,7 +22,7 @@ jobs:
           path: src
       - name: Terapkan patch Mali
         working-directory: src
-        run: git apply ../patchrepo/mali-patch-resonance-recomp
+        run: git apply ../patchrepo/mali-patch-resonance-recomp.zip
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
