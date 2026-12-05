@@ -23,9 +23,13 @@ jobs:
       - name: Terapkan patch Mali
         working-directory: src
         run: |
+      - name: Terapkan patch Mali
+        working-directory: src
+        run: |
           unzip -o ../patchrepo/Mali-patch-resonance-recomp.zip -d ../patchzip
           git apply --whitespace=nowarn ../patchzip/mali-bc-fallback.patch
-          with:
+      - uses: actions/setup-java@v4
+        with:
           distribution: temurin
           java-version: '17'
       - name: Android SDK packages
