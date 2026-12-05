@@ -22,9 +22,10 @@ jobs:
           path: src
       - name: Terapkan patch Mali
         working-directory: src
-        run: git apply ../patchrepo/mali-patch-resonance-recomp.zip
-      - uses: actions/setup-java@v4
-        with:
+        run: |
+          unzip -o ../patchrepo/Mali-patch-resonance-recomp.zip -d ../patchzip
+          git apply --whitespace=nowarn ../patchzip/mali-bc-fallback.patch
+          with:
           distribution: temurin
           java-version: '17'
       - name: Android SDK packages
