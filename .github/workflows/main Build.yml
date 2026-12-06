@@ -17,7 +17,7 @@ jobs:
         run: |
           if [ -f resonance-recomp-mali-ready (2).zip ]; then
             mkdir -p extracted
-            unzip -q -o resonance-recomp-mali-ready.zip -d extracted
+            unzip -q -o resonance-recomp-mali-ready (2).zip -d extracted
             echo "Zip diekstrak ke extracted/"
           fi
       - name: Cari folder proyek
