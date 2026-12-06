@@ -1,0 +1,2193 @@
+diff --git a/THIRD_PARTY_NOTICES.md b/THIRD_PARTY_NOTICES.md
+index 5b897d0..01cfeb8 100644
+--- a/THIRD_PARTY_NOTICES.md
++++ b/THIRD_PARTY_NOTICES.md
+@@ -8,6 +8,7 @@ This project is licensed under GPL-3.0-or-later. It uses or includes the followi
+ | [lsfg-vk](https://github.com/PancakeTAS/lsfg-vk) (via Eden) | Frame-generation integration in `runtime/src/nnsdk/nvn/lsfg/` (loads the user's own `Lossless.dll`; no Lossless Scaling code or shaders are included) | GPL-3.0-or-later |
+ | [AMD FidelityFX Super Resolution 1](https://github.com/GPUOpen-Effects/FidelityFX-FSR) | Upscaling shaders (`runtime/src/nnsdk/nvn/shaders/`, compiled into `spirv.h`) | MIT, Copyright (c) 2021 Advanced Micro Devices, Inc. |
+ | [SPIRV-Tools](https://github.com/KhronosGroup/SPIRV-Tools) | SPIR-V optimizer, built from the copy shipped in the Android NDK | Apache-2.0 (see `runtime/recompiler/LICENSE.SPIRV-Tools`) |
++| [bcdec](https://github.com/iOrange/bcdec) | BC1-BC7 texture decoder (`runtime/src/nnsdk/nvn/bcdec.h`, unchanged) for GPUs without BC support (ARM Mali) | MIT or public domain (Unlicense), see the end of the file |
+ | [sirit](https://github.com/eden-emulator/sirit) | SPIR-V emitter used by the shader recompiler | BSD-3-Clause |
+ | [SPIRV-Headers](https://github.com/KhronosGroup/SPIRV-Headers) | SPIR-V grammar headers | MIT-style (Khronos) |
+ | [{fmt}](https://github.com/fmtlib/fmt) | Formatting library used by Eden's code | MIT |
+diff --git a/runtime/CMakeLists.txt b/runtime/CMakeLists.txt
+index d1b5699..b34224c 100644
+--- a/runtime/CMakeLists.txt
++++ b/runtime/CMakeLists.txt
+@@ -29,6 +29,7 @@ add_library(nnsdk SHARED
+   src/nnsdk/nvn/device.cpp
+   src/nnsdk/nvn/cmdbuf.cpp
+   src/nnsdk/nvn/checkpoints.cpp
++  src/nnsdk/nvn/bc_decode.cpp
+   src/nnsdk/nvn/formats.cpp
+   src/nnsdk/nvn/executor.cpp
+   src/nnsdk/nvn/gpu_memory.cpp
+diff --git a/runtime/src/nnsdk/nvn/bc_decode.cpp b/runtime/src/nnsdk/nvn/bc_decode.cpp
+new file mode 100644
+index 0000000..33ac2db
+--- /dev/null
++++ b/runtime/src/nnsdk/nvn/bc_decode.cpp
+@@ -0,0 +1,144 @@
++#include "nnsdk/nvn/bc_decode.h"
++
++#include <cstring>
++
++#define BCDEC_BC4BC5_PRECISE  // bcdec_bc4/bc5 con modo con signo (BC4/BC5 SNORM)
++#define BCDEC_IMPLEMENTATION
++#include "nnsdk/nvn/bcdec.h"
++
++namespace nvn {
++
++BcKind bc_kind(VkFormat f) {
++    switch (f) {
++        case VK_FORMAT_BC1_RGBA_UNORM_BLOCK:
++        case VK_FORMAT_BC1_RGBA_SRGB_BLOCK: return kBc1;
++        case VK_FORMAT_BC1_RGB_UNORM_BLOCK:
++        case VK_FORMAT_BC1_RGB_SRGB_BLOCK: return kBc1Rgb;
++        case VK_FORMAT_BC2_UNORM_BLOCK:
++        case VK_FORMAT_BC2_SRGB_BLOCK: return kBc2;
++        case VK_FORMAT_BC3_UNORM_BLOCK:
++        case VK_FORMAT_BC3_SRGB_BLOCK: return kBc3;
++        case VK_FORMAT_BC4_UNORM_BLOCK: return kBc4U;
++        case VK_FORMAT_BC4_SNORM_BLOCK: return kBc4S;
++        case VK_FORMAT_BC5_UNORM_BLOCK: return kBc5U;
++        case VK_FORMAT_BC5_SNORM_BLOCK: return kBc5S;
++        case VK_FORMAT_BC6H_UFLOAT_BLOCK: return kBc6U;
++        case VK_FORMAT_BC6H_SFLOAT_BLOCK: return kBc6S;
++        case VK_FORMAT_BC7_UNORM_BLOCK:
++        case VK_FORMAT_BC7_SRGB_BLOCK: return kBc7;
++        default: return kBcNone;
++    }
++}
++
++VkFormat bc_fallback_format(VkFormat f) {
++    switch (f) {
++        case VK_FORMAT_BC1_RGBA_UNORM_BLOCK:
++        case VK_FORMAT_BC1_RGB_UNORM_BLOCK:
++        case VK_FORMAT_BC2_UNORM_BLOCK:
++        case VK_FORMAT_BC3_UNORM_BLOCK:
++        case VK_FORMAT_BC7_UNORM_BLOCK: return VK_FORMAT_R8G8B8A8_UNORM;
++        case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:
++        case VK_FORMAT_BC1_RGB_SRGB_BLOCK:
++        case VK_FORMAT_BC2_SRGB_BLOCK:
++        case VK_FORMAT_BC3_SRGB_BLOCK:
++        case VK_FORMAT_BC7_SRGB_BLOCK: return VK_FORMAT_R8G8B8A8_SRGB;
++        case VK_FORMAT_BC4_UNORM_BLOCK: return VK_FORMAT_R8_UNORM;
++        case VK_FORMAT_BC4_SNORM_BLOCK: return VK_FORMAT_R8_SNORM;
++        case VK_FORMAT_BC5_UNORM_BLOCK: return VK_FORMAT_R8G8_UNORM;
++        case VK_FORMAT_BC5_SNORM_BLOCK: return VK_FORMAT_R8G8_SNORM;
++        case VK_FORMAT_BC6H_UFLOAT_BLOCK:
++        case VK_FORMAT_BC6H_SFLOAT_BLOCK: return VK_FORMAT_R16G16B16A16_SFLOAT;
++        default: return VK_FORMAT_UNDEFINED;
++    }
++}
++
++uint32_t bc_texel_bytes(BcKind k) {
++    switch (k) {
++        case kBc4U:
++        case kBc4S: return 1;
++        case kBc5U:
++        case kBc5S: return 2;
++        case kBc6U:
++        case kBc6S: return 8;
++        case kBcNone: return 0;
++        default: return 4;
++    }
++}
++
++namespace {
++constexpr uint16_t kHalfOne = 0x3c00;
++
++uint32_t block_bytes(BcKind k) {
++    switch (k) {
++        case kBc1:
++        case kBc1Rgb:
++        case kBc4U:
++        case kBc4S: return 8;
++        default: return 16;
++    }
++}
++}  // namespace
++
++void bc_decode_blocks(BcKind kind, const uint8_t* blocks, uint32_t blocks_w, uint32_t blocks_h, uint32_t depth,
++                      uint8_t* out) {
++    const uint32_t texel = bc_texel_bytes(kind), bb = block_bytes(kind);
++    if (!texel) return;
++    const size_t row = size_t{blocks_w} * 4 * texel;  // bytes de una fila de texels
++    const size_t slice = row * blocks_h * 4;
++    for (uint32_t z = 0; z < depth; z++)
++        for (uint32_t by = 0; by < blocks_h; by++)
++            for (uint32_t bx = 0; bx < blocks_w; bx++) {
++                const uint8_t* src = blocks + ((size_t{z} * blocks_h + by) * blocks_w + bx) * bb;
++                uint8_t* dst = out + z * slice + size_t{by} * 4 * row + size_t{bx} * 4 * texel;
++                switch (kind) {
++                    case kBc1:
++                    case kBc1Rgb:
++                    case kBc2:
++                    case kBc3:
++                    case kBc7: {
++                        uint8_t t[64];  // 4x4 RGBA8
++                        if (kind == kBc1 || kind == kBc1Rgb) bcdec_bc1(src, t, 16);
++                        else if (kind == kBc2) bcdec_bc2(src, t, 16);
++                        else if (kind == kBc3) bcdec_bc3(src, t, 16);
++                        else bcdec_bc7(src, t, 16);
++                        if (kind == kBc1Rgb)
++                            for (int i = 0; i < 16; i++) t[i * 4 + 3] = 255;  // BC1 sin alfa: siempre opaco
++                        for (int y = 0; y < 4; y++) memcpy(dst + y * row, t + y * 16, 16);
++                        break;
++                    }
++                    case kBc4U:
++                    case kBc4S: {
++                        uint8_t t[16];
++                        bcdec_bc4(src, t, 4, kind == kBc4S);
++                        for (int y = 0; y < 4; y++) memcpy(dst + y * row, t + y * 4, 4);
++                        break;
++                    }
++                    case kBc5U:
++                    case kBc5S: {
++                        uint8_t t[32];
++                        bcdec_bc5(src, t, 8, kind == kBc5S);
++                        for (int y = 0; y < 4; y++) memcpy(dst + y * row, t + y * 8, 8);
++                        break;
++                    }
++                    case kBc6U:
++                    case kBc6S: {
++                        uint16_t t[48];  // 4x4 RGB16F (pitch en halfs)
++                        bcdec_bc6h_half(src, t, 12, kind == kBc6S);
++                        for (int y = 0; y < 4; y++) {
++                            uint16_t line[16];  // 4 texels RGBA16F
++                            for (int x = 0; x < 4; x++) {
++                                line[x * 4 + 0] = t[y * 12 + x * 3 + 0];
++                                line[x * 4 + 1] = t[y * 12 + x * 3 + 1];
++                                line[x * 4 + 2] = t[y * 12 + x * 3 + 2];
++                                line[x * 4 + 3] = kHalfOne;
++                            }
++                            memcpy(dst + y * row, line, sizeof line);
++                        }
++                        break;
++                    }
++                    default: break;
++                }
++            }
++}
++
++}  // namespace nvn
+diff --git a/runtime/src/nnsdk/nvn/bc_decode.h b/runtime/src/nnsdk/nvn/bc_decode.h
+new file mode 100644
+index 0000000..6c28951
+--- /dev/null
++++ b/runtime/src/nnsdk/nvn/bc_decode.h
+@@ -0,0 +1,44 @@
++#pragma once
++// Respaldo para GPUs sin textureCompressionBC (ARM Mali): las texturas BC1-BC7 de Switch se decodifican en la CPU a un
++// formato sin comprimir equivalente. El diseño en memoria del juego (bloques de 4x4, bytes por bloque) no cambia: solo
++// el VkFormat de la imagen (formats.cpp) y el contenido que se copia a ella (executor.cpp, subida de texturas).
++
++#include <vulkan/vulkan_core.h>
++
++#include <cstddef>
++#include <cstdint>
++
++namespace nvn {
++
++enum BcKind : uint8_t {
++    kBcNone = 0,
++    kBc1,     // BC1 con alfa de 1 bit (RGBA)
++    kBc1Rgb,  // BC1 sin alfa (opaco)
++    kBc2,
++    kBc3,
++    kBc4U,
++    kBc4S,
++    kBc5U,
++    kBc5S,
++    kBc6U,
++    kBc6S,
++    kBc7,
++};
++
++// kBcNone si no es un formato BC de Vulkan.
++BcKind bc_kind(VkFormat bc_format);
++
++// El formato sin comprimir que sustituye a un VkFormat BC: BC1/2/3/7 -> RGBA8 (UNORM o SRGB), BC4 -> R8, BC5 -> RG8
++// (UNORM o SNORM), BC6H -> RGBA16F. VK_FORMAT_UNDEFINED si no es BC.
++VkFormat bc_fallback_format(VkFormat bc_format);
++
++// Bytes por texel del formato decodificado.
++uint32_t bc_texel_bytes(BcKind kind);
++
++// Decodifica una región de bloques. `blocks` son los bloques seguidos (blocks_w * blocks_h * depth, sin relleno);
++// `out` recibe (blocks_w * 4) x (blocks_h * 4) x depth texels seguidos, bc_texel_bytes(kind) cada uno. No recorta al
++// borde de la imagen: eso lo hace el imageExtent de la copia.
++void bc_decode_blocks(BcKind kind, const uint8_t* blocks, uint32_t blocks_w, uint32_t blocks_h, uint32_t depth,
++                      uint8_t* out);
++
++}  // namespace nvn
+diff --git a/runtime/src/nnsdk/nvn/bcdec.h b/runtime/src/nnsdk/nvn/bcdec.h
+new file mode 100644
+index 0000000..553c3ec
+--- /dev/null
++++ b/runtime/src/nnsdk/nvn/bcdec.h
+@@ -0,0 +1,1512 @@
++﻿/* bcdec.h - v0.985
++   provides functions to decompress blocks of BC compressed images
++   written by Sergii "iOrange" Kudlai in 2022
++
++   This library does not allocate memory and is trying to use as less stack as possible
++
++   This library was never optimized specifically for speed but for the overall size
++   it has zero external dependencies and is not using any runtime functions
++
++   This library was writtem by humans and will never contain any LLM-generated code
++
++   Supported BC formats:
++   BC1 (also known as DXT1) + it's "binary alpha" variant BC1A (DXT1A)
++   BC2 (also known as DXT3)
++   BC3 (also known as DXT5)
++   BC4 (also known as ATI1N)
++   BC5 (also known as ATI2N)
++   BC6H (HDR format)
++   BC7
++
++   BC1/BC2/BC3/BC7 are expected to decompress into 4*4 RGBA blocks 8bit per component (32bit pixel)
++   BC4/BC5 are expected to decompress into 4*4 R/RG blocks 8bit per component (8bit and 16bit pixel)
++   BC6H is expected to decompress into 4*4 RGB blocks of either 32bit float or 16bit "half" per
++   component (96bit or 48bit pixel)
++
++   For more info, issues and suggestions please visit https://github.com/iOrange/bcdec
++
++   Configuration:
++      #define BCDEC_BC4BC5_PRECISE:
++         enables more precise but slower BC4/BC5 decoding + signed/unsigned mode
++
++   CREDITS:
++      Aras Pranckevicius (@aras-p)      - BC1/BC3 decoders optimizations (up to 3x the speed)
++                                        - BC6H/BC7 bits pulling routines optimizations
++                                        - optimized BC6H by moving unquantize out of the loop
++                                        - Split BC6H decompression function into 'half' and
++                                          'float' variants
++
++      Michael Schmidt (@RunDevelopment) - Found better "magic" coefficients for integer interpolation
++                                          of reference colors in BC1 color block, that match with
++                                          the floating point interpolation. This also made it faster
++                                          than integer division by 3!
++
++   bugfixes:
++      @linkmauve
++      @wkjarosz
++
++   LICENSE: See end of file for license information.
++*/
++
++#ifndef BCDEC_HEADER_INCLUDED
++#define BCDEC_HEADER_INCLUDED
++
++#define BCDEC_VERSION_MAJOR 0
++#define BCDEC_VERSION_MINOR 985
++
++/* if BCDEC_STATIC causes problems, try defining BCDECDEF to 'inline' or 'static inline' */
++#ifndef BCDECDEF
++#ifdef BCDEC_STATIC
++#define BCDECDEF    static
++#else
++#ifdef __cplusplus
++#define BCDECDEF    extern "C"
++#else
++#define BCDECDEF    extern
++#endif
++#endif
++#endif
++
++/*  Used information sources:
++    https://docs.microsoft.com/en-us/windows/win32/direct3d10/d3d10-graphics-programming-guide-resources-block-compression
++    https://docs.microsoft.com/en-us/windows/win32/direct3d11/bc6h-format
++    https://docs.microsoft.com/en-us/windows/win32/direct3d11/bc7-format
++    https://docs.microsoft.com/en-us/windows/win32/direct3d11/bc7-format-mode-reference
++
++    ! WARNING ! Khronos's BPTC partitions tables contain mistakes, do not use them!
++    https://www.khronos.org/registry/DataFormat/specs/1.1/dataformat.1.1.html#BPTC
++
++    ! Use tables from here instead !
++    https://www.khronos.org/registry/OpenGL/extensions/ARB/ARB_texture_compression_bptc.txt
++
++    Leaving it here as it's a nice read
++    https://fgiesen.wordpress.com/2021/10/04/gpu-bcn-decoding/
++
++    Fast half to float function from here
++    https://gist.github.com/rygorous/2144712
++*/
++
++#define BCDEC_BC1_BLOCK_SIZE    8
++#define BCDEC_BC2_BLOCK_SIZE    16
++#define BCDEC_BC3_BLOCK_SIZE    16
++#define BCDEC_BC4_BLOCK_SIZE    8
++#define BCDEC_BC5_BLOCK_SIZE    16
++#define BCDEC_BC6H_BLOCK_SIZE   16
++#define BCDEC_BC7_BLOCK_SIZE    16
++
++#define BCDEC_BC1_COMPRESSED_SIZE(w, h)     ((((w)>>2)*((h)>>2))*BCDEC_BC1_BLOCK_SIZE)
++#define BCDEC_BC2_COMPRESSED_SIZE(w, h)     ((((w)>>2)*((h)>>2))*BCDEC_BC2_BLOCK_SIZE)
++#define BCDEC_BC3_COMPRESSED_SIZE(w, h)     ((((w)>>2)*((h)>>2))*BCDEC_BC3_BLOCK_SIZE)
++#define BCDEC_BC4_COMPRESSED_SIZE(w, h)     ((((w)>>2)*((h)>>2))*BCDEC_BC4_BLOCK_SIZE)
++#define BCDEC_BC5_COMPRESSED_SIZE(w, h)     ((((w)>>2)*((h)>>2))*BCDEC_BC5_BLOCK_SIZE)
++#define BCDEC_BC6H_COMPRESSED_SIZE(w, h)    ((((w)>>2)*((h)>>2))*BCDEC_BC6H_BLOCK_SIZE)
++#define BCDEC_BC7_COMPRESSED_SIZE(w, h)     ((((w)>>2)*((h)>>2))*BCDEC_BC7_BLOCK_SIZE)
++
++BCDECDEF void bcdec_bc1(const void* compressedBlock, void* decompressedBlock, int destinationPitch);
++BCDECDEF void bcdec_bc2(const void* compressedBlock, void* decompressedBlock, int destinationPitch);
++BCDECDEF void bcdec_bc3(const void* compressedBlock, void* decompressedBlock, int destinationPitch);
++#ifndef BCDEC_BC4BC5_PRECISE
++BCDECDEF void bcdec_bc4(const void* compressedBlock, void* decompressedBlock, int destinationPitch);
++BCDECDEF void bcdec_bc5(const void* compressedBlock, void* decompressedBlock, int destinationPitch);
++#else
++BCDECDEF void bcdec_bc4(const void* compressedBlock, void* decompressedBlock, int destinationPitch, int isSigned);
++BCDECDEF void bcdec_bc5(const void* compressedBlock, void* decompressedBlock, int destinationPitch, int isSigned);
++BCDECDEF void bcdec_bc4_float(const void* compressedBlock, void* decompressedBlock, int destinationPitch, int isSigned);
++BCDECDEF void bcdec_bc5_float(const void* compressedBlock, void* decompressedBlock, int destinationPitch, int isSigned);
++#endif
++BCDECDEF void bcdec_bc6h_float(const void* compressedBlock, void* decompressedBlock, int destinationPitch, int isSigned);
++BCDECDEF void bcdec_bc6h_half(const void* compressedBlock, void* decompressedBlock, int destinationPitch, int isSigned);
++BCDECDEF void bcdec_bc7(const void* compressedBlock, void* decompressedBlock, int destinationPitch);
++
++#endif /* BCDEC_HEADER_INCLUDED */
++
++#ifdef BCDEC_IMPLEMENTATION
++
++static unsigned short bcdec__getu16le(const void* s) {
++    unsigned short l = (unsigned short)((const unsigned char*)s)[0];
++    unsigned short h = (unsigned short)((const unsigned char*)s)[1];
++    return l | (h << 8);
++}
++static unsigned int bcdec__getu32le(const void* s) {
++    unsigned int l = bcdec__getu16le(s);
++    unsigned int h = bcdec__getu16le((const unsigned char*)s + 2);
++    return l | (h << 16);
++}
++static unsigned long long bcdec__getu64le(const void* s) {
++    unsigned long long l = bcdec__getu32le(s);
++    unsigned long long h = bcdec__getu32le((const unsigned char*)s + 4);
++    return l | (h << 32);
++}
++
++static void bcdec__color_block(const void* compressedBlock, void* decompressedBlock, int destinationPitch, int onlyOpaqueMode) {
++    unsigned short c0, c1;
++    unsigned int refColors[4]; /* 0xAABBGGRR */
++    unsigned char* dstColors;
++    unsigned int colorIndices;
++    int i, j, idx;
++    unsigned int r0, g0, b0, r1, g1, b1, r, g, b;
++
++    c0 = bcdec__getu16le(compressedBlock);
++    c1 = bcdec__getu16le((const unsigned char*)compressedBlock + 2);
++
++    /* Unpack 565 ref colors */
++    r0 = (c0 >> 11) & 0x1F;
++    g0 = (c0 >> 5)  & 0x3F;
++    b0 =  c0        & 0x1F;
++
++    r1 = (c1 >> 11) & 0x1F;
++    g1 = (c1 >> 5)  & 0x3F;
++    b1 =  c1        & 0x1F;
++
++    /* Expand 565 ref colors to 888 */
++    r = (r0 * 527 + 23) >> 6;
++    g = (g0 * 259 + 33) >> 6;
++    b = (b0 * 527 + 23) >> 6;
++    refColors[0] = 0xFF000000 | (b << 16) | (g << 8) | r;
++
++    r = (r1 * 527 + 23) >> 6;
++    g = (g1 * 259 + 33) >> 6;
++    b = (b1 * 527 + 23) >> 6;
++    refColors[1] = 0xFF000000 | (b << 16) | (g << 8) | r;
++
++    if (c0 > c1 || onlyOpaqueMode) {    /* Standard BC1 mode (also BC3 color block uses ONLY this mode) */
++        /* color_2 = 2/3*color_0 + 1/3*color_1
++           color_3 = 1/3*color_0 + 2/3*color_1 */
++        r = ((2 * r0 + r1) *  351 +   61) >>  7;
++        g = ((2 * g0 + g1) * 2763 + 1039) >> 11;
++        b = ((2 * b0 + b1) *  351 +   61) >>  7;
++        refColors[2] = 0xFF000000 | (b << 16) | (g << 8) | r;
++
++        r = ((r0 + r1 * 2) *  351 +   61) >>  7;
++        g = ((g0 + g1 * 2) * 2763 + 1039) >> 11;
++        b = ((b0 + b1 * 2) *  351 +   61) >>  7;
++        refColors[3] = 0xFF000000 | (b << 16) | (g << 8) | r;
++    } else {                            /* Quite rare BC1A mode */
++        /* color_2 = 1/2*color_0 + 1/2*color_1;
++           color_3 = 0;                         */
++        r = ((r0 + r1) * 1053 +  125) >>  8;
++        g = ((g0 + g1) * 4145 + 1019) >> 11;
++        b = ((b0 + b1) * 1053 +  125) >>  8;
++        refColors[2] = 0xFF000000 | (b << 16) | (g << 8) | r;
++
++        refColors[3] = 0x00000000;
++    }
++
++    colorIndices = bcdec__getu32le((const unsigned char*)compressedBlock + 4);
++
++    /* Fill out the decompressed color block */
++    dstColors = (unsigned char*)decompressedBlock;
++    for (i = 0; i < 4; ++i) {
++        for (j = 0; j < 4; ++j) {
++            idx = colorIndices & 0x03;
++            ((unsigned int*)dstColors)[j] = refColors[idx];
++            colorIndices >>= 2;
++        }
++
++        dstColors += destinationPitch;
++    }
++}
++
++static void bcdec__sharp_alpha_block(const void* compressedBlock, void* decompressedBlock, int destinationPitch) {
++    unsigned short alpha;
++    const unsigned char* alphaPtr;
++    unsigned char* decompressed;
++    int i, j;
++
++    alphaPtr = (const unsigned char*)compressedBlock;
++    decompressed = (unsigned char*)decompressedBlock;
++
++    for (i = 0; i < 4; ++i) {
++        alpha = bcdec__getu16le(alphaPtr);
++
++        for (j = 0; j < 4; ++j) {
++            decompressed[j * 4] = ((alpha >> (4 * j)) & 0x0F) * 17;
++        }
++
++        alphaPtr += 2;
++        decompressed += destinationPitch;
++    }
++}
++
++static void bcdec__smooth_alpha_block(const void* compressedBlock, void* decompressedBlock, int destinationPitch, int pixelSize) {
++    unsigned char* decompressed;
++    unsigned char alpha[8];
++    int i, j;
++    unsigned long long block, indices;
++
++    block = bcdec__getu64le(compressedBlock);
++    decompressed = (unsigned char*)decompressedBlock;
++
++    alpha[0] = block & 0xFF;
++    alpha[1] = (block >> 8) & 0xFF;
++
++    if (alpha[0] > alpha[1]) {
++        /* 6 interpolated alpha values. */
++        alpha[2] = (6 * alpha[0] +     alpha[1]) / 7;   /* 6/7*alpha_0 + 1/7*alpha_1 */
++        alpha[3] = (5 * alpha[0] + 2 * alpha[1]) / 7;   /* 5/7*alpha_0 + 2/7*alpha_1 */
++        alpha[4] = (4 * alpha[0] + 3 * alpha[1]) / 7;   /* 4/7*alpha_0 + 3/7*alpha_1 */
++        alpha[5] = (3 * alpha[0] + 4 * alpha[1]) / 7;   /* 3/7*alpha_0 + 4/7*alpha_1 */
++        alpha[6] = (2 * alpha[0] + 5 * alpha[1]) / 7;   /* 2/7*alpha_0 + 5/7*alpha_1 */
++        alpha[7] = (    alpha[0] + 6 * alpha[1]) / 7;   /* 1/7*alpha_0 + 6/7*alpha_1 */
++    }
++    else {
++        /* 4 interpolated alpha values. */
++        alpha[2] = (4 * alpha[0] +     alpha[1]) / 5;   /* 4/5*alpha_0 + 1/5*alpha_1 */
++        alpha[3] = (3 * alpha[0] + 2 * alpha[1]) / 5;   /* 3/5*alpha_0 + 2/5*alpha_1 */
++        alpha[4] = (2 * alpha[0] + 3 * alpha[1]) / 5;   /* 2/5*alpha_0 + 3/5*alpha_1 */
++        alpha[5] = (    alpha[0] + 4 * alpha[1]) / 5;   /* 1/5*alpha_0 + 4/5*alpha_1 */
++        alpha[6] = 0x00;
++        alpha[7] = 0xFF;
++    }
++
++    indices = block >> 16;
++    for (i = 0; i < 4; ++i) {
++        for (j = 0; j < 4; ++j) {
++            decompressed[j * pixelSize] = alpha[indices & 0x07];
++            indices >>= 3;
++        }
++
++        decompressed += destinationPitch;
++    }
++}
++
++#ifdef BCDEC_BC4BC5_PRECISE
++static void bcdec__bc4_block(const void* compressedBlock, void* decompressedBlock, int destinationPitch, int pixelSize, int isSigned) {
++    signed char* sblock;
++    unsigned char* ublock;
++    int alpha[8];
++    int i, j;
++    unsigned long long block, indices;
++
++    static int aWeights4[4] = { 13107, 26215, 39321, 52429 };
++    static int aWeights6[6] = { 9363, 18724, 28086, 37450, 46812, 56173 };
++
++    block = bcdec__getu64le(compressedBlock);
++
++    if (isSigned) {
++        alpha[0] = (char)(block & 0xFF);
++        alpha[1] = (char)((block >> 8) & 0xFF);
++        if (alpha[0] < -127) alpha[0] = -127;     /* -128 clamps to -127 */
++        if (alpha[1] < -127) alpha[1] = -127;     /* -128 clamps to -127 */
++    } else {
++        alpha[0] = block & 0xFF;
++        alpha[1] = (block >> 8) & 0xFF;
++    }
++
++    if (alpha[0] > alpha[1]) {
++        /* 6 interpolated alpha values. */
++        alpha[2] = (aWeights6[5] * alpha[0] + aWeights6[0] * alpha[1] + 32768) >> 16;   /* 6/7*alpha_0 + 1/7*alpha_1 */
++        alpha[3] = (aWeights6[4] * alpha[0] + aWeights6[1] * alpha[1] + 32768) >> 16;   /* 5/7*alpha_0 + 2/7*alpha_1 */
++        alpha[4] = (aWeights6[3] * alpha[0] + aWeights6[2] * alpha[1] + 32768) >> 16;   /* 4/7*alpha_0 + 3/7*alpha_1 */
++        alpha[5] = (aWeights6[2] * alpha[0] + aWeights6[3] * alpha[1] + 32768) >> 16;   /* 3/7*alpha_0 + 4/7*alpha_1 */
++        alpha[6] = (aWeights6[1] * alpha[0] + aWeights6[4] * alpha[1] + 32768) >> 16;   /* 2/7*alpha_0 + 5/7*alpha_1 */
++        alpha[7] = (aWeights6[0] * alpha[0] + aWeights6[5] * alpha[1] + 32768) >> 16;   /* 1/7*alpha_0 + 6/7*alpha_1 */
++    } else {
++        /* 4 interpolated alpha values. */
++        alpha[2] = (aWeights4[3] * alpha[0] + aWeights4[0] * alpha[1] + 32768) >> 16;   /* 4/5*alpha_0 + 1/5*alpha_1 */
++        alpha[3] = (aWeights4[2] * alpha[0] + aWeights4[1] * alpha[1] + 32768) >> 16;   /* 3/5*alpha_0 + 2/5*alpha_1 */
++        alpha[4] = (aWeights4[1] * alpha[0] + aWeights4[2] * alpha[1] + 32768) >> 16;   /* 2/5*alpha_0 + 3/5*alpha_1 */
++        alpha[5] = (aWeights4[0] * alpha[0] + aWeights4[3] * alpha[1] + 32768) >> 16;   /* 1/5*alpha_0 + 4/5*alpha_1 */
++        alpha[6] = isSigned ? -127 :   0;
++        alpha[7] = isSigned ?  127 : 255;
++    }
++
++    indices = block >> 16;
++    if (isSigned) {
++        sblock = (signed char*)decompressedBlock;
++        for (i = 0; i < 4; ++i) {
++            for (j = 0; j < 4; ++j) {
++                sblock[j * pixelSize] = (signed char)alpha[indices & 0x07];
++                indices >>= 3;
++            }
++            sblock += destinationPitch;
++        }
++    } else {
++        ublock = (unsigned char*)decompressedBlock;
++        for (i = 0; i < 4; ++i) {
++            for (j = 0; j < 4; ++j) {
++                ublock[j * pixelSize] = (unsigned char)alpha[indices & 0x07];
++                indices >>= 3;
++            }
++            ublock += destinationPitch;
++        }
++    }
++}
++
++static void bcdec__bc4_block_float(const void* compressedBlock, void* decompressedBlock, int destinationPitch, int pixelSize, int isSigned) {
++    float* decompressed;
++    float alpha[8];
++    int i, j;
++    unsigned long long block, indices;
++
++    block = bcdec__getu64le(compressedBlock);
++    decompressed = (float*)decompressedBlock;
++
++    if (isSigned) {
++        alpha[0] = (float)((char)(block & 0xFF)) / 127.0f;
++        alpha[1] = (float)((char)((block >> 8) & 0xFF)) / 127.0f;
++        if (alpha[0] < -1.0f) alpha[0] = -1.0f;     /* -128 clamps to -127 */
++        if (alpha[1] < -1.0f) alpha[1] = -1.0f;     /* -128 clamps to -127 */
++    } else {
++        alpha[0] = (float)(block & 0xFF) / 255.0f;
++        alpha[1] = (float)((block >> 8) & 0xFF) / 255.0f;
++    }
++
++    if (alpha[0] > alpha[1]) {
++        /* 6 interpolated alpha values. */
++        alpha[2] = (6.0f * alpha[0] +        alpha[1]) / 7.0f;   /* 6/7*alpha_0 + 1/7*alpha_1 */
++        alpha[3] = (5.0f * alpha[0] + 2.0f * alpha[1]) / 7.0f;   /* 5/7*alpha_0 + 2/7*alpha_1 */
++        alpha[4] = (4.0f * alpha[0] + 3.0f * alpha[1]) / 7.0f;   /* 4/7*alpha_0 + 3/7*alpha_1 */
++        alpha[5] = (3.0f * alpha[0] + 4.0f * alpha[1]) / 7.0f;   /* 3/7*alpha_0 + 4/7*alpha_1 */
++        alpha[6] = (2.0f * alpha[0] + 5.0f * alpha[1]) / 7.0f;   /* 2/7*alpha_0 + 5/7*alpha_1 */
++        alpha[7] = (       alpha[0] + 6.0f * alpha[1]) / 7.0f;   /* 1/7*alpha_0 + 6/7*alpha_1 */
++    } else {
++        /* 4 interpolated alpha values. */
++        alpha[2] = (4.0f * alpha[0] +        alpha[1]) / 5.0f;   /* 4/5*alpha_0 + 1/5*alpha_1 */
++        alpha[3] = (3.0f * alpha[0] + 2.0f * alpha[1]) / 5.0f;   /* 3/5*alpha_0 + 2/5*alpha_1 */
++        alpha[4] = (2.0f * alpha[0] + 3.0f * alpha[1]) / 5.0f;   /* 2/5*alpha_0 + 3/5*alpha_1 */
++        alpha[5] = (       alpha[0] + 4.0f * alpha[1]) / 5.0f;   /* 1/5*alpha_0 + 4/5*alpha_1 */
++        alpha[6] = isSigned ? -1.0f : 0.0f;
++        alpha[7] = 1.0f;
++    }
++
++    indices = block >> 16;
++    for (i = 0; i < 4; ++i) {
++        for (j = 0; j < 4; ++j) {
++            decompressed[j * pixelSize] = alpha[indices & 0x07];
++            indices >>= 3;
++        }
++        decompressed += destinationPitch;
++    }
++}
++#endif /* BCDEC_BC4BC5_PRECISE */
++
++typedef struct bcdec__bitstream {
++    unsigned long long low;
++    unsigned long long high;
++} bcdec__bitstream_t;
++
++static int bcdec__bitstream_read_bits(bcdec__bitstream_t* bstream, int numBits) {
++    unsigned int mask = (1 << numBits) - 1;
++    /* Read the low N bits */
++    unsigned int bits = (bstream->low & mask);
++
++    bstream->low >>= numBits;
++    /* Put the low N bits of "high" into the high 64-N bits of "low". */
++    bstream->low |= (bstream->high & mask) << (sizeof(bstream->high) * 8 - numBits);
++    bstream->high >>= numBits;
++    
++    return bits;
++}
++
++static int bcdec__bitstream_read_bit(bcdec__bitstream_t* bstream) {
++    return bcdec__bitstream_read_bits(bstream, 1);
++}
++
++/*  reversed bits pulling, used in BC6H decoding
++    why ?? just why ??? */
++static int bcdec__bitstream_read_bits_r(bcdec__bitstream_t* bstream, int numBits) {
++    int bits = bcdec__bitstream_read_bits(bstream, numBits);
++    /* Reverse the bits. */
++    int result = 0;
++    while (numBits--) {
++        result <<= 1;
++        result |= (bits & 1);
++        bits >>= 1;
++    }
++    return result;
++}
++
++
++
++BCDECDEF void bcdec_bc1(const void* compressedBlock, void* decompressedBlock, int destinationPitch) {
++    bcdec__color_block(compressedBlock, decompressedBlock, destinationPitch, 0);
++}
++
++BCDECDEF void bcdec_bc2(const void* compressedBlock, void* decompressedBlock, int destinationPitch) {
++    bcdec__color_block(((char*)compressedBlock) + 8, decompressedBlock, destinationPitch, 1);
++    bcdec__sharp_alpha_block(compressedBlock, ((char*)decompressedBlock) + 3, destinationPitch);
++}
++
++BCDECDEF void bcdec_bc3(const void* compressedBlock, void* decompressedBlock, int destinationPitch) {
++    bcdec__color_block(((char*)compressedBlock) + 8, decompressedBlock, destinationPitch, 1);
++    bcdec__smooth_alpha_block(compressedBlock, ((char*)decompressedBlock) + 3, destinationPitch, 4);
++}
++
++#ifndef BCDEC_BC4BC5_PRECISE
++BCDECDEF void bcdec_bc4(const void* compressedBlock, void* decompressedBlock, int destinationPitch) {
++    bcdec__smooth_alpha_block(compressedBlock, decompressedBlock, destinationPitch, 1);
++#else
++BCDECDEF void bcdec_bc4(const void* compressedBlock, void* decompressedBlock, int destinationPitch, int isSigned) {
++    bcdec__bc4_block(compressedBlock, decompressedBlock, destinationPitch, 1, isSigned);
++#endif
++}
++
++#ifndef BCDEC_BC4BC5_PRECISE
++BCDECDEF void bcdec_bc5(const void* compressedBlock, void* decompressedBlock, int destinationPitch) {
++    bcdec__smooth_alpha_block(compressedBlock, decompressedBlock, destinationPitch, 2);
++    bcdec__smooth_alpha_block(((char*)compressedBlock) + 8, ((char*)decompressedBlock) + 1, destinationPitch, 2);
++#else
++BCDECDEF void bcdec_bc5(const void* compressedBlock, void* decompressedBlock, int destinationPitch, int isSigned) {
++    bcdec__bc4_block(compressedBlock, decompressedBlock, destinationPitch, 2, isSigned);
++    bcdec__bc4_block(((char*)compressedBlock) + 8, ((char*)decompressedBlock) + 1, destinationPitch, 2, isSigned);
++#endif
++}
++
++#ifdef BCDEC_BC4BC5_PRECISE
++BCDECDEF void bcdec_bc4_float(const void* compressedBlock, void* decompressedBlock, int destinationPitch, int isSigned) {
++    bcdec__bc4_block_float(compressedBlock, decompressedBlock, destinationPitch, 1, isSigned);
++}
++
++BCDECDEF void bcdec_bc5_float(const void* compressedBlock, void* decompressedBlock, int destinationPitch, int isSigned) {
++    bcdec__bc4_block_float(compressedBlock, decompressedBlock, destinationPitch, 2, isSigned);
++    bcdec__bc4_block_float(((char*)compressedBlock) + 8, ((float*)decompressedBlock) + 1, destinationPitch, 2, isSigned);
++}
++#endif /* BCDEC_BC4BC5_PRECISE */
++
++/* http://graphics.stanford.edu/~seander/bithacks.html#VariableSignExtend */
++static int bcdec__extend_sign(int val, int bits) {
++    return (val << (32 - bits)) >> (32 - bits);
++}
++
++static int bcdec__transform_inverse(int val, int a0, int bits, int isSigned) {
++    /* If the precision of A0 is "p" bits, then the transform algorithm is:
++       B0 = (B0 + A0) & ((1 << p) - 1) */
++    val = (val + a0) & ((1 << bits) - 1);
++    if (isSigned) {
++        val = bcdec__extend_sign(val, bits);
++    }
++    return val;
++}
++
++/* pretty much copy-paste from documentation */
++static int bcdec__unquantize(int val, int bits, int isSigned) {
++    int unq, s = 0;
++
++    if (!isSigned) {
++        if (bits >= 15) {
++            unq = val;
++        } else if (!val) {
++            unq = 0;
++        } else if (val == ((1 << bits) - 1)) {
++            unq = 0xFFFF;
++        } else {
++            unq = ((val << 16) + 0x8000) >> bits;
++        }
++    } else {
++        if (bits >= 16) {
++            unq = val;
++        } else {
++            if (val < 0) {
++                s = 1;
++                val = -val;
++            }
++
++            if (val == 0) {
++                unq = 0;
++            } else if (val >= ((1 << (bits - 1)) - 1)) {
++                unq = 0x7FFF;
++            } else {
++                unq = ((val << 15) + 0x4000) >> (bits - 1);
++            }
++
++            if (s) {
++                unq = -unq;
++            }
++        }
++    }
++    return unq;
++}
++
++static int bcdec__interpolate(int a, int b, int* weights, int index) {
++    return (a * (64 - weights[index]) + b * weights[index] + 32) >> 6;
++}
++
++static unsigned short bcdec__finish_unquantize(int val, int isSigned) {
++    int s;
++
++    if (!isSigned) {
++        return (unsigned short)((val * 31) >> 6);                   /* scale the magnitude by 31 / 64 */
++    } else {
++        val = (val < 0) ? -(((-val) * 31) >> 5) : (val * 31) >> 5;  /* scale the magnitude by 31 / 32 */
++        s = 0;
++        if (val < 0) {
++            s = 0x8000;
++            val = -val;
++        }
++        return (unsigned short)(s | val);
++    }
++}
++
++/* modified half_to_float_fast4 from https://gist.github.com/rygorous/2144712 */
++static float bcdec__half_to_float_quick(unsigned short half) {
++    typedef union {
++        unsigned int u;
++        float f;
++    } FP32;
++
++    static const FP32 magic = { 113 << 23 };
++    static const unsigned int shifted_exp = 0x7c00 << 13;   /* exponent mask after shift */
++    FP32 o;
++    unsigned int exp;
++
++    o.u = (half & 0x7fff) << 13;                            /* exponent/mantissa bits */
++    exp = shifted_exp & o.u;                                /* just the exponent */
++    o.u += (127 - 15) << 23;                                /* exponent adjust */
++
++    /* handle exponent special cases */
++    if (exp == shifted_exp) {                               /* Inf/NaN? */
++        o.u += (128 - 16) << 23;                            /* extra exp adjust */
++    } else if (exp == 0) {                                  /* Zero/Denormal? */
++        o.u += 1 << 23;                                     /* extra exp adjust */
++        o.f -= magic.f;                                     /* renormalize */
++    }
++
++    o.u |= (half & 0x8000) << 16;                           /* sign bit */
++    return o.f;
++}
++
++BCDECDEF void bcdec_bc6h_half(const void* compressedBlock, void* decompressedBlock, int destinationPitch, int isSigned) {
++    static char actual_bits_count[4][14] = {
++        { 10, 7, 11, 11, 11, 9, 8, 8, 8, 6, 10, 11, 12, 16 },   /*  W */
++        {  5, 6,  5,  4,  4, 5, 6, 5, 5, 6, 10,  9,  8,  4 },   /* dR */
++        {  5, 6,  4,  5,  4, 5, 5, 6, 5, 6, 10,  9,  8,  4 },   /* dG */
++        {  5, 6,  4,  4,  5, 5, 5, 5, 6, 6, 10,  9,  8,  4 }    /* dB */
++    };
++
++    /* There are 32 possible partition sets for a two-region tile.
++       Each 4x4 block represents a single shape.
++       Here also every fix-up index has MSB bit set. */
++    static unsigned char partition_sets[32][4][4] = {
++        { {128, 0,   1, 1}, {0, 0, 1, 1}, {  0, 0, 1, 1}, {0, 0, 1, 129} },   /*  0 */
++        { {128, 0,   0, 1}, {0, 0, 0, 1}, {  0, 0, 0, 1}, {0, 0, 0, 129} },   /*  1 */
++        { {128, 1,   1, 1}, {0, 1, 1, 1}, {  0, 1, 1, 1}, {0, 1, 1, 129} },   /*  2 */
++        { {128, 0,   0, 1}, {0, 0, 1, 1}, {  0, 0, 1, 1}, {0, 1, 1, 129} },   /*  3 */
++        { {128, 0,   0, 0}, {0, 0, 0, 1}, {  0, 0, 0, 1}, {0, 0, 1, 129} },   /*  4 */
++        { {128, 0,   1, 1}, {0, 1, 1, 1}, {  0, 1, 1, 1}, {1, 1, 1, 129} },   /*  5 */
++        { {128, 0,   0, 1}, {0, 0, 1, 1}, {  0, 1, 1, 1}, {1, 1, 1, 129} },   /*  6 */
++        { {128, 0,   0, 0}, {0, 0, 0, 1}, {  0, 0, 1, 1}, {0, 1, 1, 129} },   /*  7 */
++        { {128, 0,   0, 0}, {0, 0, 0, 0}, {  0, 0, 0, 1}, {0, 0, 1, 129} },   /*  8 */
++        { {128, 0,   1, 1}, {0, 1, 1, 1}, {  1, 1, 1, 1}, {1, 1, 1, 129} },   /*  9 */
++        { {128, 0,   0, 0}, {0, 0, 0, 1}, {  0, 1, 1, 1}, {1, 1, 1, 129} },   /* 10 */
++        { {128, 0,   0, 0}, {0, 0, 0, 0}, {  0, 0, 0, 1}, {0, 1, 1, 129} },   /* 11 */
++        { {128, 0,   0, 1}, {0, 1, 1, 1}, {  1, 1, 1, 1}, {1, 1, 1, 129} },   /* 12 */
++        { {128, 0,   0, 0}, {0, 0, 0, 0}, {  1, 1, 1, 1}, {1, 1, 1, 129} },   /* 13 */
++        { {128, 0,   0, 0}, {1, 1, 1, 1}, {  1, 1, 1, 1}, {1, 1, 1, 129} },   /* 14 */
++        { {128, 0,   0, 0}, {0, 0, 0, 0}, {  0, 0, 0, 0}, {1, 1, 1, 129} },   /* 15 */
++        { {128, 0,   0, 0}, {1, 0, 0, 0}, {  1, 1, 1, 0}, {1, 1, 1, 129} },   /* 16 */
++        { {128, 1, 129, 1}, {0, 0, 0, 1}, {  0, 0, 0, 0}, {0, 0, 0,   0} },   /* 17 */
++        { {128, 0,   0, 0}, {0, 0, 0, 0}, {129, 0, 0, 0}, {1, 1, 1,   0} },   /* 18 */
++        { {128, 1, 129, 1}, {0, 0, 1, 1}, {  0, 0, 0, 1}, {0, 0, 0,   0} },   /* 19 */
++        { {128, 0, 129, 1}, {0, 0, 0, 1}, {  0, 0, 0, 0}, {0, 0, 0,   0} },   /* 20 */
++        { {128, 0,   0, 0}, {1, 0, 0, 0}, {129, 1, 0, 0}, {1, 1, 1,   0} },   /* 21 */
++        { {128, 0,   0, 0}, {0, 0, 0, 0}, {129, 0, 0, 0}, {1, 1, 0,   0} },   /* 22 */
++        { {128, 1,   1, 1}, {0, 0, 1, 1}, {  0, 0, 1, 1}, {0, 0, 0, 129} },   /* 23 */
++        { {128, 0, 129, 1}, {0, 0, 0, 1}, {  0, 0, 0, 1}, {0, 0, 0,   0} },   /* 24 */
++        { {128, 0,   0, 0}, {1, 0, 0, 0}, {129, 0, 0, 0}, {1, 1, 0,   0} },   /* 25 */
++        { {128, 1, 129, 0}, {0, 1, 1, 0}, {  0, 1, 1, 0}, {0, 1, 1,   0} },   /* 26 */
++        { {128, 0, 129, 1}, {0, 1, 1, 0}, {  0, 1, 1, 0}, {1, 1, 0,   0} },   /* 27 */
++        { {128, 0,   0, 1}, {0, 1, 1, 1}, {129, 1, 1, 0}, {1, 0, 0,   0} },   /* 28 */
++        { {128, 0,   0, 0}, {1, 1, 1, 1}, {129, 1, 1, 1}, {0, 0, 0,   0} },   /* 29 */
++        { {128, 1, 129, 1}, {0, 0, 0, 1}, {  1, 0, 0, 0}, {1, 1, 1,   0} },   /* 30 */
++        { {128, 0, 129, 1}, {1, 0, 0, 1}, {  1, 0, 0, 1}, {1, 1, 0,   0} }    /* 31 */
++    };
++
++    static int aWeight3[8] = { 0, 9, 18, 27, 37, 46, 55, 64 };
++    static int aWeight4[16] = { 0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64 };
++
++    bcdec__bitstream_t bstream;
++    int mode, partition, numPartitions, i, j, partitionSet, indexBits, index, ep_i, actualBits0Mode;
++    int r[4], g[4], b[4];       /* wxyz */
++    unsigned short* decompressed;
++    int* weights;
++
++    decompressed = (unsigned short*)decompressedBlock;
++
++    bstream.low = bcdec__getu64le(compressedBlock);
++    bstream.high = bcdec__getu64le((const unsigned char*)compressedBlock + 8);
++
++    r[0] = r[1] = r[2] = r[3] = 0;
++    g[0] = g[1] = g[2] = g[3] = 0;
++    b[0] = b[1] = b[2] = b[3] = 0;
++
++    mode = bcdec__bitstream_read_bits(&bstream, 2);
++    if (mode > 1) {
++        mode |= (bcdec__bitstream_read_bits(&bstream, 3) << 2);
++    }
++
++    /* modes >= 11 (10 in my code) are using 0 one, others will read it from the bitstream */
++    partition = 0;
++
++    switch (mode) {
++        /* mode 1 */
++        case 0b00: {
++            /* Partitition indices: 46 bits
++               Partition: 5 bits
++               Color Endpoints: 75 bits (10.555, 10.555, 10.555) */
++            g[2] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* gy[4]   */
++            b[2] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* by[4]   */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* bz[4]   */
++            r[0] |= bcdec__bitstream_read_bits(&bstream, 10);       /* rw[9:0] */
++            g[0] |= bcdec__bitstream_read_bits(&bstream, 10);       /* gw[9:0] */
++            b[0] |= bcdec__bitstream_read_bits(&bstream, 10);       /* bw[9:0] */
++            r[1] |= bcdec__bitstream_read_bits(&bstream, 5);        /* rx[4:0] */
++            g[3] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* gz[4]   */
++            g[2] |= bcdec__bitstream_read_bits(&bstream, 4);        /* gy[3:0] */
++            g[1] |= bcdec__bitstream_read_bits(&bstream, 5);        /* gx[4:0] */
++            b[3] |= bcdec__bitstream_read_bit(&bstream);            /* bz[0]   */
++            g[3] |= bcdec__bitstream_read_bits(&bstream, 4);        /* gz[3:0] */
++            b[1] |= bcdec__bitstream_read_bits(&bstream, 5);        /* bx[4:0] */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 1;       /* bz[1]   */
++            b[2] |= bcdec__bitstream_read_bits(&bstream, 4);        /* by[3:0] */
++            r[2] |= bcdec__bitstream_read_bits(&bstream, 5);        /* ry[4:0] */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 2;       /* bz[2]   */
++            r[3] |= bcdec__bitstream_read_bits(&bstream, 5);        /* rz[4:0] */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 3;       /* bz[3]   */
++            partition = bcdec__bitstream_read_bits(&bstream, 5);    /* d[4:0]  */
++            mode = 0;
++        } break;
++
++        /* mode 2 */
++        case 0b01: {
++            /* Partitition indices: 46 bits
++               Partition: 5 bits
++               Color Endpoints: 75 bits (7666, 7666, 7666) */
++            g[2] |= bcdec__bitstream_read_bit(&bstream) << 5;       /* gy[5]   */
++            g[3] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* gz[4]   */
++            g[3] |= bcdec__bitstream_read_bit(&bstream) << 5;       /* gz[5]   */
++            r[0] |= bcdec__bitstream_read_bits(&bstream, 7);        /* rw[6:0] */
++            b[3] |= bcdec__bitstream_read_bit(&bstream);            /* bz[0]   */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 1;       /* bz[1]   */
++            b[2] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* by[4]   */
++            g[0] |= bcdec__bitstream_read_bits(&bstream, 7);        /* gw[6:0] */
++            b[2] |= bcdec__bitstream_read_bit(&bstream) << 5;       /* by[5]   */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 2;       /* bz[2]   */
++            g[2] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* gy[4]   */
++            b[0] |= bcdec__bitstream_read_bits(&bstream, 7);        /* bw[6:0] */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 3;       /* bz[3]   */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 5;       /* bz[5]   */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* bz[4]   */
++            r[1] |= bcdec__bitstream_read_bits(&bstream, 6);        /* rx[5:0] */
++            g[2] |= bcdec__bitstream_read_bits(&bstream, 4);        /* gy[3:0] */
++            g[1] |= bcdec__bitstream_read_bits(&bstream, 6);        /* gx[5:0] */
++            g[3] |= bcdec__bitstream_read_bits(&bstream, 4);        /* gz[3:0] */
++            b[1] |= bcdec__bitstream_read_bits(&bstream, 6);        /* bx[5:0] */
++            b[2] |= bcdec__bitstream_read_bits(&bstream, 4);        /* by[3:0] */
++            r[2] |= bcdec__bitstream_read_bits(&bstream, 6);        /* ry[5:0] */
++            r[3] |= bcdec__bitstream_read_bits(&bstream, 6);        /* rz[5:0] */
++            partition = bcdec__bitstream_read_bits(&bstream, 5);    /* d[4:0]  */
++            mode = 1;
++        } break;
++
++        /* mode 3 */
++        case 0b00010: {
++            /* Partitition indices: 46 bits
++               Partition: 5 bits
++               Color Endpoints: 72 bits (11.555, 11.444, 11.444) */
++            r[0] |= bcdec__bitstream_read_bits(&bstream, 10);       /* rw[9:0] */
++            g[0] |= bcdec__bitstream_read_bits(&bstream, 10);       /* gw[9:0] */
++            b[0] |= bcdec__bitstream_read_bits(&bstream, 10);       /* bw[9:0] */
++            r[1] |= bcdec__bitstream_read_bits(&bstream, 5);        /* rx[4:0] */
++            r[0] |= bcdec__bitstream_read_bit(&bstream) << 10;      /* rw[10]  */
++            g[2] |= bcdec__bitstream_read_bits(&bstream, 4);        /* gy[3:0] */
++            g[1] |= bcdec__bitstream_read_bits(&bstream, 4);        /* gx[3:0] */
++            g[0] |= bcdec__bitstream_read_bit(&bstream) << 10;      /* gw[10]  */
++            b[3] |= bcdec__bitstream_read_bit(&bstream);            /* bz[0]   */
++            g[3] |= bcdec__bitstream_read_bits(&bstream, 4);        /* gz[3:0] */
++            b[1] |= bcdec__bitstream_read_bits(&bstream, 4);        /* bx[3:0] */
++            b[0] |= bcdec__bitstream_read_bit(&bstream) << 10;      /* bw[10]  */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 1;       /* bz[1]   */
++            b[2] |= bcdec__bitstream_read_bits(&bstream, 4);        /* by[3:0] */
++            r[2] |= bcdec__bitstream_read_bits(&bstream, 5);        /* ry[4:0] */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 2;       /* bz[2]   */
++            r[3] |= bcdec__bitstream_read_bits(&bstream, 5);        /* rz[4:0] */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 3;       /* bz[3]   */
++            partition = bcdec__bitstream_read_bits(&bstream, 5);    /* d[4:0]  */
++            mode = 2;
++        } break;
++
++        /* mode 4 */
++        case 0b00110: {
++            /* Partitition indices: 46 bits
++               Partition: 5 bits
++               Color Endpoints: 72 bits (11.444, 11.555, 11.444) */
++            r[0] |= bcdec__bitstream_read_bits(&bstream, 10);       /* rw[9:0] */
++            g[0] |= bcdec__bitstream_read_bits(&bstream, 10);       /* gw[9:0] */
++            b[0] |= bcdec__bitstream_read_bits(&bstream, 10);       /* bw[9:0] */
++            r[1] |= bcdec__bitstream_read_bits(&bstream, 4);        /* rx[3:0] */
++            r[0] |= bcdec__bitstream_read_bit(&bstream) << 10;      /* rw[10]  */
++            g[3] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* gz[4]   */
++            g[2] |= bcdec__bitstream_read_bits(&bstream, 4);        /* gy[3:0] */
++            g[1] |= bcdec__bitstream_read_bits(&bstream, 5);        /* gx[4:0] */
++            g[0] |= bcdec__bitstream_read_bit(&bstream) << 10;      /* gw[10]  */
++            g[3] |= bcdec__bitstream_read_bits(&bstream, 4);        /* gz[3:0] */
++            b[1] |= bcdec__bitstream_read_bits(&bstream, 4);        /* bx[3:0] */
++            b[0] |= bcdec__bitstream_read_bit(&bstream) << 10;      /* bw[10]  */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 1;       /* bz[1]   */
++            b[2] |= bcdec__bitstream_read_bits(&bstream, 4);        /* by[3:0] */
++            r[2] |= bcdec__bitstream_read_bits(&bstream, 4);        /* ry[3:0] */
++            b[3] |= bcdec__bitstream_read_bit(&bstream);            /* bz[0]   */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 2;       /* bz[2]   */
++            r[3] |= bcdec__bitstream_read_bits(&bstream, 4);        /* rz[3:0] */
++            g[2] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* gy[4]   */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 3;       /* bz[3]   */
++            partition = bcdec__bitstream_read_bits(&bstream, 5);    /* d[4:0]  */
++            mode = 3;
++        } break;
++
++        /* mode 5 */
++        case 0b01010: {
++            /* Partitition indices: 46 bits
++               Partition: 5 bits
++               Color Endpoints: 72 bits (11.444, 11.444, 11.555) */
++            r[0] |= bcdec__bitstream_read_bits(&bstream, 10);       /* rw[9:0] */
++            g[0] |= bcdec__bitstream_read_bits(&bstream, 10);       /* gw[9:0] */
++            b[0] |= bcdec__bitstream_read_bits(&bstream, 10);       /* bw[9:0] */
++            r[1] |= bcdec__bitstream_read_bits(&bstream, 4);        /* rx[3:0] */
++            r[0] |= bcdec__bitstream_read_bit(&bstream) << 10;      /* rw[10]  */
++            b[2] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* by[4]   */
++            g[2] |= bcdec__bitstream_read_bits(&bstream, 4);        /* gy[3:0] */
++            g[1] |= bcdec__bitstream_read_bits(&bstream, 4);        /* gx[3:0] */
++            g[0] |= bcdec__bitstream_read_bit(&bstream) << 10;      /* gw[10]  */
++            b[3] |= bcdec__bitstream_read_bit(&bstream);            /* bz[0]   */
++            g[3] |= bcdec__bitstream_read_bits(&bstream, 4);        /* gz[3:0] */
++            b[1] |= bcdec__bitstream_read_bits(&bstream, 5);        /* bx[4:0] */
++            b[0] |= bcdec__bitstream_read_bit(&bstream) << 10;      /* bw[10]  */
++            b[2] |= bcdec__bitstream_read_bits(&bstream, 4);        /* by[3:0] */
++            r[2] |= bcdec__bitstream_read_bits(&bstream, 4);        /* ry[3:0] */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 1;       /* bz[1]   */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 2;       /* bz[2]   */
++            r[3] |= bcdec__bitstream_read_bits(&bstream, 4);        /* rz[3:0] */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* bz[4]   */ 
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 3;       /* bz[3]   */
++            partition = bcdec__bitstream_read_bits(&bstream, 5);    /* d[4:0]  */
++            mode = 4;
++        } break;
++
++        /* mode 6 */
++        case 0b01110: {
++            /* Partitition indices: 46 bits
++               Partition: 5 bits
++               Color Endpoints: 72 bits (9555, 9555, 9555) */
++            r[0] |= bcdec__bitstream_read_bits(&bstream, 9);        /* rw[8:0] */
++            b[2] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* by[4]   */
++            g[0] |= bcdec__bitstream_read_bits(&bstream, 9);        /* gw[8:0] */
++            g[2] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* gy[4]   */
++            b[0] |= bcdec__bitstream_read_bits(&bstream, 9);        /* bw[8:0] */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* bz[4]   */
++            r[1] |= bcdec__bitstream_read_bits(&bstream, 5);        /* rx[4:0] */
++            g[3] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* gz[4]   */
++            g[2] |= bcdec__bitstream_read_bits(&bstream, 4);        /* gy[3:0] */
++            g[1] |= bcdec__bitstream_read_bits(&bstream, 5);        /* gx[4:0] */
++            b[3] |= bcdec__bitstream_read_bit(&bstream);            /* bz[0]   */
++            g[3] |= bcdec__bitstream_read_bits(&bstream, 4);        /* gx[3:0] */
++            b[1] |= bcdec__bitstream_read_bits(&bstream, 5);        /* bx[4:0] */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 1;       /* bz[1]   */
++            b[2] |= bcdec__bitstream_read_bits(&bstream, 4);        /* by[3:0] */
++            r[2] |= bcdec__bitstream_read_bits(&bstream, 5);        /* ry[4:0] */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 2;       /* bz[2]   */
++            r[3] |= bcdec__bitstream_read_bits(&bstream, 5);        /* rz[4:0] */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 3;       /* bz[3]   */
++            partition = bcdec__bitstream_read_bits(&bstream, 5);    /* d[4:0]  */
++            mode = 5;
++        } break;
++
++        /* mode 7 */
++        case 0b10010: {
++            /* Partitition indices: 46 bits
++               Partition: 5 bits
++               Color Endpoints: 72 bits (8666, 8555, 8555) */
++            r[0] |= bcdec__bitstream_read_bits(&bstream, 8);        /* rw[7:0] */
++            g[3] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* gz[4]   */
++            b[2] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* by[4]   */
++            g[0] |= bcdec__bitstream_read_bits(&bstream, 8);        /* gw[7:0] */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 2;       /* bz[2]   */
++            g[2] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* gy[4]   */
++            b[0] |= bcdec__bitstream_read_bits(&bstream, 8);        /* bw[7:0] */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 3;       /* bz[3]   */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* bz[4]   */
++            r[1] |= bcdec__bitstream_read_bits(&bstream, 6);        /* rx[5:0] */
++            g[2] |= bcdec__bitstream_read_bits(&bstream, 4);        /* gy[3:0] */
++            g[1] |= bcdec__bitstream_read_bits(&bstream, 5);        /* gx[4:0] */
++            b[3] |= bcdec__bitstream_read_bit(&bstream);            /* bz[0]   */
++            g[3] |= bcdec__bitstream_read_bits(&bstream, 4);        /* gz[3:0] */
++            b[1] |= bcdec__bitstream_read_bits(&bstream, 5);        /* bx[4:0] */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 1;       /* bz[1]   */
++            b[2] |= bcdec__bitstream_read_bits(&bstream, 4);        /* by[3:0] */
++            r[2] |= bcdec__bitstream_read_bits(&bstream, 6);        /* ry[5:0] */
++            r[3] |= bcdec__bitstream_read_bits(&bstream, 6);        /* rz[5:0] */
++            partition = bcdec__bitstream_read_bits(&bstream, 5);    /* d[4:0]  */
++            mode = 6;
++        } break;
++
++        /* mode 8 */
++        case 0b10110: {
++            /* Partitition indices: 46 bits
++               Partition: 5 bits
++               Color Endpoints: 72 bits (8555, 8666, 8555) */
++            r[0] |= bcdec__bitstream_read_bits(&bstream, 8);        /* rw[7:0] */
++            b[3] |= bcdec__bitstream_read_bit(&bstream);            /* bz[0]   */
++            b[2] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* by[4]   */
++            g[0] |= bcdec__bitstream_read_bits(&bstream, 8);        /* gw[7:0] */
++            g[2] |= bcdec__bitstream_read_bit(&bstream) << 5;       /* gy[5]   */
++            g[2] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* gy[4]   */
++            b[0] |= bcdec__bitstream_read_bits(&bstream, 8);        /* bw[7:0] */
++            g[3] |= bcdec__bitstream_read_bit(&bstream) << 5;       /* gz[5]   */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* bz[4]   */
++            r[1] |= bcdec__bitstream_read_bits(&bstream, 5);        /* rx[4:0] */
++            g[3] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* gz[4]   */
++            g[2] |= bcdec__bitstream_read_bits(&bstream, 4);        /* gy[3:0] */
++            g[1] |= bcdec__bitstream_read_bits(&bstream, 6);        /* gx[5:0] */
++            g[3] |= bcdec__bitstream_read_bits(&bstream, 4);        /* zx[3:0] */
++            b[1] |= bcdec__bitstream_read_bits(&bstream, 5);        /* bx[4:0] */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 1;       /* bz[1]   */
++            b[2] |= bcdec__bitstream_read_bits(&bstream, 4);        /* by[3:0] */
++            r[2] |= bcdec__bitstream_read_bits(&bstream, 5);        /* ry[4:0] */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 2;       /* bz[2]   */
++            r[3] |= bcdec__bitstream_read_bits(&bstream, 5);        /* rz[4:0] */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 3;       /* bz[3]   */
++            partition = bcdec__bitstream_read_bits(&bstream, 5);    /* d[4:0]  */
++            mode = 7;
++        } break;
++
++        /* mode 9 */
++        case 0b11010: {
++            /* Partitition indices: 46 bits
++               Partition: 5 bits
++               Color Endpoints: 72 bits (8555, 8555, 8666) */
++            r[0] |= bcdec__bitstream_read_bits(&bstream, 8);        /* rw[7:0] */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 1;       /* bz[1]   */
++            b[2] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* by[4]   */
++            g[0] |= bcdec__bitstream_read_bits(&bstream, 8);        /* gw[7:0] */
++            b[2] |= bcdec__bitstream_read_bit(&bstream) << 5;       /* by[5]   */
++            g[2] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* gy[4]   */
++            b[0] |= bcdec__bitstream_read_bits(&bstream, 8);        /* bw[7:0] */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 5;       /* bz[5]   */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* bz[4]   */
++            r[1] |= bcdec__bitstream_read_bits(&bstream, 5);        /* bw[4:0] */
++            g[3] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* gz[4]   */
++            g[2] |= bcdec__bitstream_read_bits(&bstream, 4);        /* gy[3:0] */
++            g[1] |= bcdec__bitstream_read_bits(&bstream, 5);        /* gx[4:0] */
++            b[3] |= bcdec__bitstream_read_bit(&bstream);            /* bz[0]   */
++            g[3] |= bcdec__bitstream_read_bits(&bstream, 4);        /* gz[3:0] */
++            b[1] |= bcdec__bitstream_read_bits(&bstream, 6);        /* bx[5:0] */
++            b[2] |= bcdec__bitstream_read_bits(&bstream, 4);        /* by[3:0] */
++            r[2] |= bcdec__bitstream_read_bits(&bstream, 5);        /* ry[4:0] */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 2;       /* bz[2]   */
++            r[3] |= bcdec__bitstream_read_bits(&bstream, 5);        /* rz[4:0] */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 3;       /* bz[3]   */
++            partition = bcdec__bitstream_read_bits(&bstream, 5);    /* d[4:0]  */
++            mode = 8;
++        } break;
++
++        /* mode 10 */
++        case 0b11110: {
++            /* Partitition indices: 46 bits
++               Partition: 5 bits
++               Color Endpoints: 72 bits (6666, 6666, 6666) */
++            r[0] |= bcdec__bitstream_read_bits(&bstream, 6);        /* rw[5:0] */
++            g[3] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* gz[4]   */
++            b[3] |= bcdec__bitstream_read_bit(&bstream);            /* bz[0]   */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 1;       /* bz[1]   */
++            b[2] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* by[4]   */
++            g[0] |= bcdec__bitstream_read_bits(&bstream, 6);        /* gw[5:0] */
++            g[2] |= bcdec__bitstream_read_bit(&bstream) << 5;       /* gy[5]   */
++            b[2] |= bcdec__bitstream_read_bit(&bstream) << 5;       /* by[5]   */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 2;       /* bz[2]   */
++            g[2] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* gy[4]   */
++            b[0] |= bcdec__bitstream_read_bits(&bstream, 6);        /* bw[5:0] */
++            g[3] |= bcdec__bitstream_read_bit(&bstream) << 5;       /* gz[5]   */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 3;       /* bz[3]   */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 5;       /* bz[5]   */
++            b[3] |= bcdec__bitstream_read_bit(&bstream) << 4;       /* bz[4]   */
++            r[1] |= bcdec__bitstream_read_bits(&bstream, 6);        /* rx[5:0] */
++            g[2] |= bcdec__bitstream_read_bits(&bstream, 4);        /* gy[3:0] */
++            g[1] |= bcdec__bitstream_read_bits(&bstream, 6);        /* gx[5:0] */
++            g[3] |= bcdec__bitstream_read_bits(&bstream, 4);        /* gz[3:0] */
++            b[1] |= bcdec__bitstream_read_bits(&bstream, 6);        /* bx[5:0] */
++            b[2] |= bcdec__bitstream_read_bits(&bstream, 4);        /* by[3:0] */
++            r[2] |= bcdec__bitstream_read_bits(&bstream, 6);        /* ry[5:0] */
++            r[3] |= bcdec__bitstream_read_bits(&bstream, 6);        /* rz[5:0] */
++            partition = bcdec__bitstream_read_bits(&bstream, 5);    /* d[4:0]  */
++            mode = 9;
++        } break;
++
++        /* mode 11 */
++        case 0b00011: {
++            /* Partitition indices: 63 bits
++               Partition: 0 bits
++               Color Endpoints: 60 bits (10.10, 10.10, 10.10) */
++            r[0] |= bcdec__bitstream_read_bits(&bstream, 10);       /* rw[9:0] */
++            g[0] |= bcdec__bitstream_read_bits(&bstream, 10);       /* gw[9:0] */
++            b[0] |= bcdec__bitstream_read_bits(&bstream, 10);       /* bw[9:0] */
++            r[1] |= bcdec__bitstream_read_bits(&bstream, 10);       /* rx[9:0] */
++            g[1] |= bcdec__bitstream_read_bits(&bstream, 10);       /* gx[9:0] */
++            b[1] |= bcdec__bitstream_read_bits(&bstream, 10);       /* bx[9:0] */
++            mode = 10;
++        } break;
++
++        /* mode 12 */
++        case 0b00111: {
++            /* Partitition indices: 63 bits
++               Partition: 0 bits
++               Color Endpoints: 60 bits (11.9, 11.9, 11.9) */
++            r[0] |= bcdec__bitstream_read_bits(&bstream, 10);       /* rw[9:0] */
++            g[0] |= bcdec__bitstream_read_bits(&bstream, 10);       /* gw[9:0] */
++            b[0] |= bcdec__bitstream_read_bits(&bstream, 10);       /* bw[9:0] */
++            r[1] |= bcdec__bitstream_read_bits(&bstream, 9);        /* rx[8:0] */
++            r[0] |= bcdec__bitstream_read_bit(&bstream) << 10;      /* rw[10]  */
++            g[1] |= bcdec__bitstream_read_bits(&bstream, 9);        /* gx[8:0] */
++            g[0] |= bcdec__bitstream_read_bit(&bstream) << 10;      /* gw[10]  */
++            b[1] |= bcdec__bitstream_read_bits(&bstream, 9);        /* bx[8:0] */
++            b[0] |= bcdec__bitstream_read_bit(&bstream) << 10;      /* bw[10]  */
++            mode = 11;
++        } break;
++
++        /* mode 13 */
++        case 0b01011: {
++            /* Partitition indices: 63 bits
++               Partition: 0 bits
++               Color Endpoints: 60 bits (12.8, 12.8, 12.8) */
++            r[0] |= bcdec__bitstream_read_bits(&bstream, 10);       /* rw[9:0] */
++            g[0] |= bcdec__bitstream_read_bits(&bstream, 10);       /* gw[9:0] */
++            b[0] |= bcdec__bitstream_read_bits(&bstream, 10);       /* bw[9:0] */
++            r[1] |= bcdec__bitstream_read_bits(&bstream, 8);        /* rx[7:0] */
++            r[0] |= bcdec__bitstream_read_bits_r(&bstream, 2) << 10;/* rx[10:11] */
++            g[1] |= bcdec__bitstream_read_bits(&bstream, 8);        /* gx[7:0] */
++            g[0] |= bcdec__bitstream_read_bits_r(&bstream, 2) << 10;/* gx[10:11] */
++            b[1] |= bcdec__bitstream_read_bits(&bstream, 8);        /* bx[7:0] */
++            b[0] |= bcdec__bitstream_read_bits_r(&bstream, 2) << 10;/* bx[10:11] */
++            mode = 12;
++        } break;
++
++        /* mode 14 */
++        case 0b01111: {
++            /* Partitition indices: 63 bits
++               Partition: 0 bits
++               Color Endpoints: 60 bits (16.4, 16.4, 16.4) */
++            r[0] |= bcdec__bitstream_read_bits(&bstream, 10);       /* rw[9:0] */
++            g[0] |= bcdec__bitstream_read_bits(&bstream, 10);       /* gw[9:0] */
++            b[0] |= bcdec__bitstream_read_bits(&bstream, 10);       /* bw[9:0] */
++            r[1] |= bcdec__bitstream_read_bits(&bstream, 4);        /* rx[3:0] */
++            r[0] |= bcdec__bitstream_read_bits_r(&bstream, 6) << 10;/* rw[10:15] */
++            g[1] |= bcdec__bitstream_read_bits(&bstream, 4);        /* gx[3:0] */
++            g[0] |= bcdec__bitstream_read_bits_r(&bstream, 6) << 10;/* gw[10:15] */
++            b[1] |= bcdec__bitstream_read_bits(&bstream, 4);        /* bx[3:0] */
++            b[0] |= bcdec__bitstream_read_bits_r(&bstream, 6) << 10;/* bw[10:15] */
++            mode = 13;
++        } break;
++
++        default: {
++            /* Modes 10011, 10111, 11011, and 11111 (not shown) are reserved.
++               Do not use these in your encoder. If the hardware is passed blocks
++               with one of these modes specified, the resulting decompressed block
++               must contain all zeroes in all channels except for the alpha channel. */
++            for (i = 0; i < 4; ++i) {
++                for (j = 0; j < 4; ++j) {
++                    decompressed[j * 3 + 0] = 0;
++                    decompressed[j * 3 + 1] = 0;
++                    decompressed[j * 3 + 2] = 0;
++                }
++                decompressed += destinationPitch;
++            }
++
++            return;
++        }
++    }
++
++    numPartitions = (mode >= 10) ? 0 : 1;
++
++    actualBits0Mode = actual_bits_count[0][mode];
++    if (isSigned) {
++        r[0] = bcdec__extend_sign(r[0], actualBits0Mode);
++        g[0] = bcdec__extend_sign(g[0], actualBits0Mode);
++        b[0] = bcdec__extend_sign(b[0], actualBits0Mode);
++    }
++
++    /* Mode 11 (like Mode 10) does not use delta compression,
++       and instead stores both color endpoints explicitly.  */
++    if ((mode != 9 && mode != 10) || isSigned) {
++        for (i = 1; i < (numPartitions + 1) * 2; ++i) {
++            r[i] = bcdec__extend_sign(r[i], actual_bits_count[1][mode]);
++            g[i] = bcdec__extend_sign(g[i], actual_bits_count[2][mode]);
++            b[i] = bcdec__extend_sign(b[i], actual_bits_count[3][mode]);
++        }
++    }
++
++    if (mode != 9 && mode != 10) {
++        for (i = 1; i < (numPartitions + 1) * 2; ++i) {
++            r[i] = bcdec__transform_inverse(r[i], r[0], actualBits0Mode, isSigned);
++            g[i] = bcdec__transform_inverse(g[i], g[0], actualBits0Mode, isSigned);
++            b[i] = bcdec__transform_inverse(b[i], b[0], actualBits0Mode, isSigned);
++        }
++    }
++
++    for (i = 0; i < (numPartitions + 1) * 2; ++i) {
++        r[i] = bcdec__unquantize(r[i], actualBits0Mode, isSigned);
++        g[i] = bcdec__unquantize(g[i], actualBits0Mode, isSigned);
++        b[i] = bcdec__unquantize(b[i], actualBits0Mode, isSigned);
++    }
++
++    weights = (mode >= 10) ? aWeight4 : aWeight3;
++    for (i = 0; i < 4; ++i) {
++        for (j = 0; j < 4; ++j) {
++            partitionSet = (mode >= 10) ? ((i|j) ? 0 : 128) : partition_sets[partition][i][j];
++
++            indexBits = (mode >= 10) ? 4 : 3;
++            /* fix-up index is specified with one less bit */
++            /* The fix-up index for subset 0 is always index 0 */
++            if (partitionSet & 0x80) {
++                indexBits--;
++            }
++            partitionSet &= 0x01;
++
++            index = bcdec__bitstream_read_bits(&bstream, indexBits);
++
++            ep_i = partitionSet * 2;
++            decompressed[j * 3 + 0] = bcdec__finish_unquantize(
++                                            bcdec__interpolate(r[ep_i], r[ep_i+1], weights, index), isSigned);
++            decompressed[j * 3 + 1] = bcdec__finish_unquantize(
++                                            bcdec__interpolate(g[ep_i], g[ep_i+1], weights, index), isSigned);
++            decompressed[j * 3 + 2] = bcdec__finish_unquantize(
++                                            bcdec__interpolate(b[ep_i], b[ep_i+1], weights, index), isSigned);
++        }
++
++        decompressed += destinationPitch;
++    }
++}
++
++BCDECDEF void bcdec_bc6h_float(const void* compressedBlock, void* decompressedBlock, int destinationPitch, int isSigned) {
++    unsigned short block[16*3];
++    float* decompressed;
++    const unsigned short* b;
++    int i, j;
++
++    bcdec_bc6h_half(compressedBlock, block, 4*3, isSigned);
++    b = block;
++    decompressed = (float*)decompressedBlock;
++    for (i = 0; i < 4; ++i) {
++        for (j = 0; j < 4; ++j) {
++            decompressed[j * 3 + 0] = bcdec__half_to_float_quick(*b++);
++            decompressed[j * 3 + 1] = bcdec__half_to_float_quick(*b++);
++            decompressed[j * 3 + 2] = bcdec__half_to_float_quick(*b++);
++        }
++        decompressed += destinationPitch;
++    }
++}
++
++static void bcdec__swap_values(int* a, int* b) {
++    a[0] ^= b[0], b[0] ^= a[0], a[0] ^= b[0];
++}
++
++BCDECDEF void bcdec_bc7(const void* compressedBlock, void* decompressedBlock, int destinationPitch) {
++    static char actual_bits_count[2][8] = {
++        { 4, 6, 5, 7, 5, 7, 7, 5 },     /* RGBA  */
++        { 0, 0, 0, 0, 6, 8, 7, 5 },     /* Alpha */
++    };
++
++    /* There are 64 possible partition sets for a two-region tile.
++       Each 4x4 block represents a single shape.
++       Here also every fix-up index has MSB bit set. */
++    static unsigned char partition_sets[2][64][4][4] = {
++        {   /* Partition table for 2-subset BPTC */
++            { {128, 0,   1, 1}, {0, 0,   1, 1}, {  0, 0, 1, 1}, {0, 0, 1, 129} }, /*  0 */
++            { {128, 0,   0, 1}, {0, 0,   0, 1}, {  0, 0, 0, 1}, {0, 0, 0, 129} }, /*  1 */
++            { {128, 1,   1, 1}, {0, 1,   1, 1}, {  0, 1, 1, 1}, {0, 1, 1, 129} }, /*  2 */
++            { {128, 0,   0, 1}, {0, 0,   1, 1}, {  0, 0, 1, 1}, {0, 1, 1, 129} }, /*  3 */
++            { {128, 0,   0, 0}, {0, 0,   0, 1}, {  0, 0, 0, 1}, {0, 0, 1, 129} }, /*  4 */
++            { {128, 0,   1, 1}, {0, 1,   1, 1}, {  0, 1, 1, 1}, {1, 1, 1, 129} }, /*  5 */
++            { {128, 0,   0, 1}, {0, 0,   1, 1}, {  0, 1, 1, 1}, {1, 1, 1, 129} }, /*  6 */
++            { {128, 0,   0, 0}, {0, 0,   0, 1}, {  0, 0, 1, 1}, {0, 1, 1, 129} }, /*  7 */
++            { {128, 0,   0, 0}, {0, 0,   0, 0}, {  0, 0, 0, 1}, {0, 0, 1, 129} }, /*  8 */
++            { {128, 0,   1, 1}, {0, 1,   1, 1}, {  1, 1, 1, 1}, {1, 1, 1, 129} }, /*  9 */
++            { {128, 0,   0, 0}, {0, 0,   0, 1}, {  0, 1, 1, 1}, {1, 1, 1, 129} }, /* 10 */
++            { {128, 0,   0, 0}, {0, 0,   0, 0}, {  0, 0, 0, 1}, {0, 1, 1, 129} }, /* 11 */
++            { {128, 0,   0, 1}, {0, 1,   1, 1}, {  1, 1, 1, 1}, {1, 1, 1, 129} }, /* 12 */
++            { {128, 0,   0, 0}, {0, 0,   0, 0}, {  1, 1, 1, 1}, {1, 1, 1, 129} }, /* 13 */
++            { {128, 0,   0, 0}, {1, 1,   1, 1}, {  1, 1, 1, 1}, {1, 1, 1, 129} }, /* 14 */
++            { {128, 0,   0, 0}, {0, 0,   0, 0}, {  0, 0, 0, 0}, {1, 1, 1, 129} }, /* 15 */
++            { {128, 0,   0, 0}, {1, 0,   0, 0}, {  1, 1, 1, 0}, {1, 1, 1, 129} }, /* 16 */
++            { {128, 1, 129, 1}, {0, 0,   0, 1}, {  0, 0, 0, 0}, {0, 0, 0,   0} }, /* 17 */
++            { {128, 0,   0, 0}, {0, 0,   0, 0}, {129, 0, 0, 0}, {1, 1, 1,   0} }, /* 18 */
++            { {128, 1, 129, 1}, {0, 0,   1, 1}, {  0, 0, 0, 1}, {0, 0, 0,   0} }, /* 19 */
++            { {128, 0, 129, 1}, {0, 0,   0, 1}, {  0, 0, 0, 0}, {0, 0, 0,   0} }, /* 20 */
++            { {128, 0,   0, 0}, {1, 0,   0, 0}, {129, 1, 0, 0}, {1, 1, 1,   0} }, /* 21 */
++            { {128, 0,   0, 0}, {0, 0,   0, 0}, {129, 0, 0, 0}, {1, 1, 0,   0} }, /* 22 */
++            { {128, 1,   1, 1}, {0, 0,   1, 1}, {  0, 0, 1, 1}, {0, 0, 0, 129} }, /* 23 */
++            { {128, 0, 129, 1}, {0, 0,   0, 1}, {  0, 0, 0, 1}, {0, 0, 0,   0} }, /* 24 */
++            { {128, 0,   0, 0}, {1, 0,   0, 0}, {129, 0, 0, 0}, {1, 1, 0,   0} }, /* 25 */
++            { {128, 1, 129, 0}, {0, 1,   1, 0}, {  0, 1, 1, 0}, {0, 1, 1,   0} }, /* 26 */
++            { {128, 0, 129, 1}, {0, 1,   1, 0}, {  0, 1, 1, 0}, {1, 1, 0,   0} }, /* 27 */
++            { {128, 0,   0, 1}, {0, 1,   1, 1}, {129, 1, 1, 0}, {1, 0, 0,   0} }, /* 28 */
++            { {128, 0,   0, 0}, {1, 1,   1, 1}, {129, 1, 1, 1}, {0, 0, 0,   0} }, /* 29 */
++            { {128, 1, 129, 1}, {0, 0,   0, 1}, {  1, 0, 0, 0}, {1, 1, 1,   0} }, /* 30 */
++            { {128, 0, 129, 1}, {1, 0,   0, 1}, {  1, 0, 0, 1}, {1, 1, 0,   0} }, /* 31 */
++            { {128, 1,   0, 1}, {0, 1,   0, 1}, {  0, 1, 0, 1}, {0, 1, 0, 129} }, /* 32 */
++            { {128, 0,   0, 0}, {1, 1,   1, 1}, {  0, 0, 0, 0}, {1, 1, 1, 129} }, /* 33 */
++            { {128, 1,   0, 1}, {1, 0, 129, 0}, {  0, 1, 0, 1}, {1, 0, 1,   0} }, /* 34 */
++            { {128, 0,   1, 1}, {0, 0,   1, 1}, {129, 1, 0, 0}, {1, 1, 0,   0} }, /* 35 */
++            { {128, 0, 129, 1}, {1, 1,   0, 0}, {  0, 0, 1, 1}, {1, 1, 0,   0} }, /* 36 */
++            { {128, 1,   0, 1}, {0, 1,   0, 1}, {129, 0, 1, 0}, {1, 0, 1,   0} }, /* 37 */
++            { {128, 1,   1, 0}, {1, 0,   0, 1}, {  0, 1, 1, 0}, {1, 0, 0, 129} }, /* 38 */
++            { {128, 1,   0, 1}, {1, 0,   1, 0}, {  1, 0, 1, 0}, {0, 1, 0, 129} }, /* 39 */
++            { {128, 1, 129, 1}, {0, 0,   1, 1}, {  1, 1, 0, 0}, {1, 1, 1,   0} }, /* 40 */
++            { {128, 0,   0, 1}, {0, 0,   1, 1}, {129, 1, 0, 0}, {1, 0, 0,   0} }, /* 41 */
++            { {128, 0, 129, 1}, {0, 0,   1, 0}, {  0, 1, 0, 0}, {1, 1, 0,   0} }, /* 42 */
++            { {128, 0, 129, 1}, {1, 0,   1, 1}, {  1, 1, 0, 1}, {1, 1, 0,   0} }, /* 43 */
++            { {128, 1, 129, 0}, {1, 0,   0, 1}, {  1, 0, 0, 1}, {0, 1, 1,   0} }, /* 44 */
++            { {128, 0,   1, 1}, {1, 1,   0, 0}, {  1, 1, 0, 0}, {0, 0, 1, 129} }, /* 45 */
++            { {128, 1,   1, 0}, {0, 1,   1, 0}, {  1, 0, 0, 1}, {1, 0, 0, 129} }, /* 46 */
++            { {128, 0,   0, 0}, {0, 1, 129, 0}, {  0, 1, 1, 0}, {0, 0, 0,   0} }, /* 47 */
++            { {128, 1,   0, 0}, {1, 1, 129, 0}, {  0, 1, 0, 0}, {0, 0, 0,   0} }, /* 48 */
++            { {128, 0, 129, 0}, {0, 1,   1, 1}, {  0, 0, 1, 0}, {0, 0, 0,   0} }, /* 49 */
++            { {128, 0,   0, 0}, {0, 0, 129, 0}, {  0, 1, 1, 1}, {0, 0, 1,   0} }, /* 50 */
++            { {128, 0,   0, 0}, {0, 1,   0, 0}, {129, 1, 1, 0}, {0, 1, 0,   0} }, /* 51 */
++            { {128, 1,   1, 0}, {1, 1,   0, 0}, {  1, 0, 0, 1}, {0, 0, 1, 129} }, /* 52 */
++            { {128, 0,   1, 1}, {0, 1,   1, 0}, {  1, 1, 0, 0}, {1, 0, 0, 129} }, /* 53 */
++            { {128, 1, 129, 0}, {0, 0,   1, 1}, {  1, 0, 0, 1}, {1, 1, 0,   0} }, /* 54 */
++            { {128, 0, 129, 1}, {1, 0,   0, 1}, {  1, 1, 0, 0}, {0, 1, 1,   0} }, /* 55 */
++            { {128, 1,   1, 0}, {1, 1,   0, 0}, {  1, 1, 0, 0}, {1, 0, 0, 129} }, /* 56 */
++            { {128, 1,   1, 0}, {0, 0,   1, 1}, {  0, 0, 1, 1}, {1, 0, 0, 129} }, /* 57 */
++            { {128, 1,   1, 1}, {1, 1,   1, 0}, {  1, 0, 0, 0}, {0, 0, 0, 129} }, /* 58 */
++            { {128, 0,   0, 1}, {1, 0,   0, 0}, {  1, 1, 1, 0}, {0, 1, 1, 129} }, /* 59 */
++            { {128, 0,   0, 0}, {1, 1,   1, 1}, {  0, 0, 1, 1}, {0, 0, 1, 129} }, /* 60 */
++            { {128, 0, 129, 1}, {0, 0,   1, 1}, {  1, 1, 1, 1}, {0, 0, 0,   0} }, /* 61 */
++            { {128, 0, 129, 0}, {0, 0,   1, 0}, {  1, 1, 1, 0}, {1, 1, 1,   0} }, /* 62 */
++            { {128, 1,   0, 0}, {0, 1,   0, 0}, {  0, 1, 1, 1}, {0, 1, 1, 129} }  /* 63 */
++        },
++        {   /* Partition table for 3-subset BPTC */
++            { {128, 0, 1, 129}, {0,   0,   1, 1}, {  0,   2,   2, 1}, {  2,   2, 2, 130} }, /*  0 */
++            { {128, 0, 0, 129}, {0,   0,   1, 1}, {130,   2,   1, 1}, {  2,   2, 2,   1} }, /*  1 */
++            { {128, 0, 0,   0}, {2,   0,   0, 1}, {130,   2,   1, 1}, {  2,   2, 1, 129} }, /*  2 */
++            { {128, 2, 2, 130}, {0,   0,   2, 2}, {  0,   0,   1, 1}, {  0,   1, 1, 129} }, /*  3 */
++            { {128, 0, 0,   0}, {0,   0,   0, 0}, {129,   1,   2, 2}, {  1,   1, 2, 130} }, /*  4 */
++            { {128, 0, 1, 129}, {0,   0,   1, 1}, {  0,   0,   2, 2}, {  0,   0, 2, 130} }, /*  5 */
++            { {128, 0, 2, 130}, {0,   0,   2, 2}, {  1,   1,   1, 1}, {  1,   1, 1, 129} }, /*  6 */
++            { {128, 0, 1,   1}, {0,   0,   1, 1}, {130,   2,   1, 1}, {  2,   2, 1, 129} }, /*  7 */
++            { {128, 0, 0,   0}, {0,   0,   0, 0}, {129,   1,   1, 1}, {  2,   2, 2, 130} }, /*  8 */
++            { {128, 0, 0,   0}, {1,   1,   1, 1}, {129,   1,   1, 1}, {  2,   2, 2, 130} }, /*  9 */
++            { {128, 0, 0,   0}, {1,   1, 129, 1}, {  2,   2,   2, 2}, {  2,   2, 2, 130} }, /* 10 */
++            { {128, 0, 1,   2}, {0,   0, 129, 2}, {  0,   0,   1, 2}, {  0,   0, 1, 130} }, /* 11 */
++            { {128, 1, 1,   2}, {0,   1, 129, 2}, {  0,   1,   1, 2}, {  0,   1, 1, 130} }, /* 12 */
++            { {128, 1, 2,   2}, {0, 129,   2, 2}, {  0,   1,   2, 2}, {  0,   1, 2, 130} }, /* 13 */
++            { {128, 0, 1, 129}, {0,   1,   1, 2}, {  1,   1,   2, 2}, {  1,   2, 2, 130} }, /* 14 */
++            { {128, 0, 1, 129}, {2,   0,   0, 1}, {130,   2,   0, 0}, {  2,   2, 2,   0} }, /* 15 */
++            { {128, 0, 0, 129}, {0,   0,   1, 1}, {  0,   1,   1, 2}, {  1,   1, 2, 130} }, /* 16 */
++            { {128, 1, 1, 129}, {0,   0,   1, 1}, {130,   0,   0, 1}, {  2,   2, 0,   0} }, /* 17 */
++            { {128, 0, 0,   0}, {1,   1,   2, 2}, {129,   1,   2, 2}, {  1,   1, 2, 130} }, /* 18 */
++            { {128, 0, 2, 130}, {0,   0,   2, 2}, {  0,   0,   2, 2}, {  1,   1, 1, 129} }, /* 19 */
++            { {128, 1, 1, 129}, {0,   1,   1, 1}, {  0,   2,   2, 2}, {  0,   2, 2, 130} }, /* 20 */
++            { {128, 0, 0, 129}, {0,   0,   0, 1}, {130,   2,   2, 1}, {  2,   2, 2,   1} }, /* 21 */
++            { {128, 0, 0,   0}, {0,   0, 129, 1}, {  0,   1,   2, 2}, {  0,   1, 2, 130} }, /* 22 */
++            { {128, 0, 0,   0}, {1,   1,   0, 0}, {130,   2, 129, 0}, {  2,   2, 1,   0} }, /* 23 */
++            { {128, 1, 2, 130}, {0, 129,   2, 2}, {  0,   0,   1, 1}, {  0,   0, 0,   0} }, /* 24 */
++            { {128, 0, 1,   2}, {0,   0,   1, 2}, {129,   1,   2, 2}, {  2,   2, 2, 130} }, /* 25 */
++            { {128, 1, 1,   0}, {1,   2, 130, 1}, {129,   2,   2, 1}, {  0,   1, 1,   0} }, /* 26 */
++            { {128, 0, 0,   0}, {0,   1, 129, 0}, {  1,   2, 130, 1}, {  1,   2, 2,   1} }, /* 27 */
++            { {128, 0, 2,   2}, {1,   1,   0, 2}, {129,   1,   0, 2}, {  0,   0, 2, 130} }, /* 28 */
++            { {128, 1, 1,   0}, {0, 129,   1, 0}, {  2,   0,   0, 2}, {  2,   2, 2, 130} }, /* 29 */
++            { {128, 0, 1,   1}, {0,   1,   2, 2}, {  0,   1, 130, 2}, {  0,   0, 1, 129} }, /* 30 */
++            { {128, 0, 0,   0}, {2,   0,   0, 0}, {130,   2,   1, 1}, {  2,   2, 2, 129} }, /* 31 */
++            { {128, 0, 0,   0}, {0,   0,   0, 2}, {129,   1,   2, 2}, {  1,   2, 2, 130} }, /* 32 */
++            { {128, 2, 2, 130}, {0,   0,   2, 2}, {  0,   0,   1, 2}, {  0,   0, 1, 129} }, /* 33 */
++            { {128, 0, 1, 129}, {0,   0,   1, 2}, {  0,   0,   2, 2}, {  0,   2, 2, 130} }, /* 34 */
++            { {128, 1, 2,   0}, {0, 129,   2, 0}, {  0,   1, 130, 0}, {  0,   1, 2,   0} }, /* 35 */
++            { {128, 0, 0,   0}, {1,   1, 129, 1}, {  2,   2, 130, 2}, {  0,   0, 0,   0} }, /* 36 */
++            { {128, 1, 2,   0}, {1,   2,   0, 1}, {130,   0, 129, 2}, {  0,   1, 2,   0} }, /* 37 */
++            { {128, 1, 2,   0}, {2,   0,   1, 2}, {129, 130,   0, 1}, {  0,   1, 2,   0} }, /* 38 */
++            { {128, 0, 1,   1}, {2,   2,   0, 0}, {  1,   1, 130, 2}, {  0,   0, 1, 129} }, /* 39 */
++            { {128, 0, 1,   1}, {1,   1, 130, 2}, {  2,   2,   0, 0}, {  0,   0, 1, 129} }, /* 40 */
++            { {128, 1, 0, 129}, {0,   1,   0, 1}, {  2,   2,   2, 2}, {  2,   2, 2, 130} }, /* 41 */
++            { {128, 0, 0,   0}, {0,   0,   0, 0}, {130,   1,   2, 1}, {  2,   1, 2, 129} }, /* 42 */
++            { {128, 0, 2,   2}, {1, 129,   2, 2}, {  0,   0,   2, 2}, {  1,   1, 2, 130} }, /* 43 */
++            { {128, 0, 2, 130}, {0,   0,   1, 1}, {  0,   0,   2, 2}, {  0,   0, 1, 129} }, /* 44 */
++            { {128, 2, 2,   0}, {1,   2, 130, 1}, {  0,   2,   2, 0}, {  1,   2, 2, 129} }, /* 45 */
++            { {128, 1, 0,   1}, {2,   2, 130, 2}, {  2,   2,   2, 2}, {  0,   1, 0, 129} }, /* 46 */
++            { {128, 0, 0,   0}, {2,   1,   2, 1}, {130,   1,   2, 1}, {  2,   1, 2, 129} }, /* 47 */
++            { {128, 1, 0, 129}, {0,   1,   0, 1}, {  0,   1,   0, 1}, {  2,   2, 2, 130} }, /* 48 */
++            { {128, 2, 2, 130}, {0,   1,   1, 1}, {  0,   2,   2, 2}, {  0,   1, 1, 129} }, /* 49 */
++            { {128, 0, 0,   2}, {1, 129,   1, 2}, {  0,   0,   0, 2}, {  1,   1, 1, 130} }, /* 50 */
++            { {128, 0, 0,   0}, {2, 129,   1, 2}, {  2,   1,   1, 2}, {  2,   1, 1, 130} }, /* 51 */
++            { {128, 2, 2,   2}, {0, 129,   1, 1}, {  0,   1,   1, 1}, {  0,   2, 2, 130} }, /* 52 */
++            { {128, 0, 0,   2}, {1,   1,   1, 2}, {129,   1,   1, 2}, {  0,   0, 0, 130} }, /* 53 */
++            { {128, 1, 1,   0}, {0, 129,   1, 0}, {  0,   1,   1, 0}, {  2,   2, 2, 130} }, /* 54 */
++            { {128, 0, 0,   0}, {0,   0,   0, 0}, {  2,   1, 129, 2}, {  2,   1, 1, 130} }, /* 55 */
++            { {128, 1, 1,   0}, {0, 129,   1, 0}, {  2,   2,   2, 2}, {  2,   2, 2, 130} }, /* 56 */
++            { {128, 0, 2,   2}, {0,   0,   1, 1}, {  0,   0, 129, 1}, {  0,   0, 2, 130} }, /* 57 */
++            { {128, 0, 2,   2}, {1,   1,   2, 2}, {129,   1,   2, 2}, {  0,   0, 2, 130} }, /* 58 */
++            { {128, 0, 0,   0}, {0,   0,   0, 0}, {  0,   0,   0, 0}, {  2, 129, 1, 130} }, /* 59 */
++            { {128, 0, 0, 130}, {0,   0,   0, 1}, {  0,   0,   0, 2}, {  0,   0, 0, 129} }, /* 60 */
++            { {128, 2, 2,   2}, {1,   2,   2, 2}, {  0,   2,   2, 2}, {129,   2, 2, 130} }, /* 61 */
++            { {128, 1, 0, 129}, {2,   2,   2, 2}, {  2,   2,   2, 2}, {  2,   2, 2, 130} }, /* 62 */
++            { {128, 1, 1, 129}, {2,   0,   1, 1}, {130,   2,   0, 1}, {  2,   2, 2,   0} }  /* 63 */
++        }
++    };
++
++    static int aWeight2[] = { 0, 21, 43, 64 };
++    static int aWeight3[] = { 0, 9, 18, 27, 37, 46, 55, 64 };
++    static int aWeight4[] = { 0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64 };
++
++    static unsigned char sModeHasPBits = 0b11001011;
++
++    bcdec__bitstream_t bstream;
++    int mode, partition, numPartitions, numEndpoints, i, j, k, rotation, partitionSet;
++    int indexSelectionBit, indexBits, indexBits2, index, index2;
++    int endpoints[6][4];
++    char indices[4][4];
++    int r, g, b, a;
++    int* weights, * weights2;
++    unsigned char* decompressed;
++
++    decompressed = (unsigned char*)decompressedBlock;
++
++    bstream.low = bcdec__getu64le(compressedBlock);
++    bstream.high = bcdec__getu64le((const unsigned char*)compressedBlock + 8);
++
++    for (mode = 0; mode < 8 && (0 == bcdec__bitstream_read_bit(&bstream)); ++mode);
++
++    /* unexpected mode, clear the block (transparent black) */
++    if (mode >= 8) {
++        for (i = 0; i < 4; ++i) {
++            for (j = 0; j < 4; ++j) {
++                decompressed[j * 4 + 0] = 0;
++                decompressed[j * 4 + 1] = 0;
++                decompressed[j * 4 + 2] = 0;
++                decompressed[j * 4 + 3] = 0;
++            }
++            decompressed += destinationPitch;
++        }
++
++        return;
++    }
++
++    partition = 0;
++    numPartitions = 1;
++    rotation = 0;
++    indexSelectionBit = 0;
++
++    if (mode == 0 || mode == 1 || mode == 2 || mode == 3 || mode == 7) {
++        numPartitions = (mode == 0 || mode == 2) ? 3 : 2;
++        partition = bcdec__bitstream_read_bits(&bstream, (mode == 0) ? 4 : 6);
++    }
++
++    numEndpoints = numPartitions * 2;
++
++    if (mode == 4 || mode == 5) {
++        rotation = bcdec__bitstream_read_bits(&bstream, 2);
++
++        if (mode == 4) {
++            indexSelectionBit = bcdec__bitstream_read_bit(&bstream);
++        }
++    }
++
++    /* Extract endpoints */
++    /* RGB */
++    for (i = 0; i < 3; ++i) {
++        for (j = 0; j < numEndpoints; ++j) {
++            endpoints[j][i] = bcdec__bitstream_read_bits(&bstream, actual_bits_count[0][mode]);
++        }
++    }
++    /* Alpha (if any) */
++    if (actual_bits_count[1][mode] > 0) {
++        for (j = 0; j < numEndpoints; ++j) {
++            endpoints[j][3] = bcdec__bitstream_read_bits(&bstream, actual_bits_count[1][mode]);
++        }
++    }
++
++    /* Fully decode endpoints */
++    /* First handle modes that have P-bits */
++    if (mode == 0 || mode == 1 || mode == 3 || mode == 6 || mode == 7) {
++        for (i = 0; i < numEndpoints; ++i) {
++            /* component-wise left-shift */
++            for (j = 0; j < 4; ++j) {
++                endpoints[i][j] <<= 1;
++            }
++        }
++
++        /* if P-bit is shared */
++        if (mode == 1) {
++            i = bcdec__bitstream_read_bit(&bstream);
++            j = bcdec__bitstream_read_bit(&bstream);
++
++            /* rgb component-wise insert pbits */
++            for (k = 0; k < 3; ++k) {
++                endpoints[0][k] |= i;
++                endpoints[1][k] |= i;
++                endpoints[2][k] |= j;
++                endpoints[3][k] |= j;
++            }
++        } else if (sModeHasPBits & (1 << mode)) {
++            /* unique P-bit per endpoint */
++            for (i = 0; i < numEndpoints; ++i) {
++                j = bcdec__bitstream_read_bit(&bstream);
++                for (k = 0; k < 4; ++k) {
++                    endpoints[i][k] |= j;
++                }
++            }
++        }
++    }
++
++    for (i = 0; i < numEndpoints; ++i) {
++        /* get color components precision including pbit */
++        j = actual_bits_count[0][mode] + ((sModeHasPBits >> mode) & 1);
++
++        for (k = 0; k < 3; ++k) {
++            /* left shift endpoint components so that their MSB lies in bit 7 */
++            endpoints[i][k] = endpoints[i][k] << (8 - j);
++            /* Replicate each component's MSB into the LSBs revealed by the left-shift operation above */
++            endpoints[i][k] = endpoints[i][k] | (endpoints[i][k] >> j);
++        }
++
++        /* get alpha component precision including pbit */
++        j = actual_bits_count[1][mode] + ((sModeHasPBits >> mode) & 1);
++
++        /* left shift endpoint components so that their MSB lies in bit 7 */
++        endpoints[i][3] = endpoints[i][3] << (8 - j);
++        /* Replicate each component's MSB into the LSBs revealed by the left-shift operation above */
++        endpoints[i][3] = endpoints[i][3] | (endpoints[i][3] >> j);
++    }
++
++    /* If this mode does not explicitly define the alpha component */
++    /* set alpha equal to 1.0 */
++    if (!actual_bits_count[1][mode]) {
++        for (j = 0; j < numEndpoints; ++j) {
++            endpoints[j][3] = 0xFF;
++        }
++    }
++
++    /* Determine weights tables */
++    indexBits = (mode == 0 || mode == 1) ? 3 : ((mode == 6) ? 4 : 2);
++    indexBits2 = (mode == 4) ? 3 : ((mode == 5) ? 2 : 0);
++    weights = (indexBits == 2) ? aWeight2 : ((indexBits == 3) ? aWeight3 : aWeight4);
++    weights2 = (indexBits2 == 2) ? aWeight2 : aWeight3;
++
++    /* Quite inconvenient that indices aren't interleaved so we have to make 2 passes here */
++    /* Pass #1: collecting color indices */
++    for (i = 0; i < 4; ++i) {
++        for (j = 0; j < 4; ++j) {
++            partitionSet = (numPartitions == 1) ? ((i | j) ? 0 : 128) : partition_sets[numPartitions - 2][partition][i][j];
++
++            indexBits = (mode == 0 || mode == 1) ? 3 : ((mode == 6) ? 4 : 2);
++            /* fix-up index is specified with one less bit */
++            /* The fix-up index for subset 0 is always index 0 */
++            if (partitionSet & 0x80) {
++                indexBits--;
++            }
++
++            indices[i][j] = bcdec__bitstream_read_bits(&bstream, indexBits);
++        }
++    }
++
++    /* Pass #2: reading alpha indices (if any) and interpolating & rotating */
++    for (i = 0; i < 4; ++i) {
++        for (j = 0; j < 4; ++j) {
++            partitionSet = (numPartitions == 1) ? ((i|j) ? 0 : 128) : partition_sets[numPartitions - 2][partition][i][j];
++            partitionSet &= 0x03;
++
++            index = indices[i][j];
++
++            if (!indexBits2) {
++                r = bcdec__interpolate(endpoints[partitionSet * 2][0], endpoints[partitionSet * 2 + 1][0], weights, index);
++                g = bcdec__interpolate(endpoints[partitionSet * 2][1], endpoints[partitionSet * 2 + 1][1], weights, index);
++                b = bcdec__interpolate(endpoints[partitionSet * 2][2], endpoints[partitionSet * 2 + 1][2], weights, index);
++                a = bcdec__interpolate(endpoints[partitionSet * 2][3], endpoints[partitionSet * 2 + 1][3], weights, index);
++            } else {
++                index2 = bcdec__bitstream_read_bits(&bstream, (i|j) ? indexBits2 : (indexBits2 - 1));
++                /* The index value for interpolating color comes from the secondary index bits for the texel
++                   if the mode has an index selection bit and its value is one, and from the primary index bits otherwise.
++                   The alpha index comes from the secondary index bits if the block has a secondary index and
++                   the block either doesn’t have an index selection bit or that bit is zero, and from the primary index bits otherwise. */
++                if (!indexSelectionBit) {
++                    r = bcdec__interpolate(endpoints[partitionSet * 2][0], endpoints[partitionSet * 2 + 1][0],  weights,  index);
++                    g = bcdec__interpolate(endpoints[partitionSet * 2][1], endpoints[partitionSet * 2 + 1][1],  weights,  index);
++                    b = bcdec__interpolate(endpoints[partitionSet * 2][2], endpoints[partitionSet * 2 + 1][2],  weights,  index);
++                    a = bcdec__interpolate(endpoints[partitionSet * 2][3], endpoints[partitionSet * 2 + 1][3], weights2, index2);
++                } else {
++                    r = bcdec__interpolate(endpoints[partitionSet * 2][0], endpoints[partitionSet * 2 + 1][0], weights2, index2);
++                    g = bcdec__interpolate(endpoints[partitionSet * 2][1], endpoints[partitionSet * 2 + 1][1], weights2, index2);
++                    b = bcdec__interpolate(endpoints[partitionSet * 2][2], endpoints[partitionSet * 2 + 1][2], weights2, index2);
++                    a = bcdec__interpolate(endpoints[partitionSet * 2][3], endpoints[partitionSet * 2 + 1][3],  weights,  index);
++                }
++            }
++
++            switch (rotation) {
++                case 1: {   /* 01 – Block format is Scalar(R) Vector(AGB) - swap A and R */
++                    bcdec__swap_values(&a, &r);
++                } break;
++                case 2: {   /* 10 – Block format is Scalar(G) Vector(RAB) - swap A and G */
++                    bcdec__swap_values(&a, &g);
++                } break;
++                case 3: {   /* 11 - Block format is Scalar(B) Vector(RGA) - swap A and B */
++                    bcdec__swap_values(&a, &b);
++                } break;
++            }
++
++            decompressed[j * 4 + 0] = r;
++            decompressed[j * 4 + 1] = g;
++            decompressed[j * 4 + 2] = b;
++            decompressed[j * 4 + 3] = a;
++        }
++
++        decompressed += destinationPitch;
++    }
++}
++
++#endif /* BCDEC_IMPLEMENTATION */
++
++/* LICENSE:
++
++This software is available under 2 licenses -- choose whichever you prefer.
++
++------------------------------------------------------------------------------
++ALTERNATIVE A - MIT License
++
++Copyright (c) 2022 Sergii Kudlai
++
++Permission is hereby granted, free of charge, to any person obtaining a copy of
++this software and associated documentation files (the "Software"), to deal in
++the Software without restriction, including without limitation the rights to
++use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
++of the Software, and to permit persons to whom the Software is furnished to do
++so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++SOFTWARE.
++
++------------------------------------------------------------------------------
++ALTERNATIVE B - The Unlicense
++
++This is free and unencumbered software released into the public domain.
++
++Anyone is free to copy, modify, publish, use, compile, sell, or
++distribute this software, either in source code form or as a compiled
++binary, for any purpose, commercial or non-commercial, and by any
++means.
++
++In jurisdictions that recognize copyright laws, the author or authors
++of this software dedicate any and all copyright interest in the
++software to the public domain. We make this dedication for the benefit
++of the public at large and to the detriment of our heirs and
++successors. We intend this dedication to be an overt act of
++relinquishment in perpetuity of all present and future rights to this
++software under copyright law.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
++EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
++MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
++IN NO EVENT SHALL THE AUTHORS BE LIABLE FOR ANY CLAIM, DAMAGES OR
++OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
++ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
++OTHER DEALINGS IN THE SOFTWARE.
++
++For more information, please refer to <https://unlicense.org>
++
++*/
+diff --git a/runtime/src/nnsdk/nvn/executor.cpp b/runtime/src/nnsdk/nvn/executor.cpp
+index 1bfd0d8..82659dc 100644
+--- a/runtime/src/nnsdk/nvn/executor.cpp
++++ b/runtime/src/nnsdk/nvn/executor.cpp
+@@ -38,6 +38,7 @@
+ #include <type_traits>
+ #include <unordered_map>
+ 
++#include "nnsdk/nvn/bc_decode.h"
+ #include "nnsdk/nvn/commands.h"
+ #include "nnsdk/watch.h"
+ #include "nnsdk/nvn/fsr.h"
+@@ -1747,6 +1748,7 @@ private:
+     void crumb_end();
+     void crumb_stage(const ProgramStage* s);
+     void crumb_report();
++    void query_failed(VkResult r, const char* what);  // vkGetQueryPoolResults con el envío terminado devolvió un error
+     int64_t reserve_margin_ns();
+     int64_t reserve_margin_ = 2000000;
+     std::chrono::steady_clock::time_point reserve_next_{};
+@@ -3671,6 +3673,7 @@ void Executor::prof_gpu_report() {
+     const VkResult r = vkGetQueryPoolResults(vk()->device, prof_pool_, 0, n, n * sizeof(uint64_t), t.data(), sizeof(uint64_t),
+                                              VK_QUERY_RESULT_64_BIT);
+     prof_frame_ = ~0ull;
++    if (r != VK_SUCCESS) query_failed(r, "perfil");
+     if (r != VK_SUCCESS || n < 2) return;
+     struct Group {
+         double ms = 0;
+@@ -3722,12 +3725,23 @@ void Executor::commit_game_gpu(int64_t gpu_ns) {
+     g_game_gpu_serial.fetch_add(1, std::memory_order_release);
+ }
+ 
++// vkGetQueryPoolResults, con el envío ya terminado en la GPU, devolvió un error (las tres llamadas leen sin WAIT_BIT). En el
++// Mediatek el DEVICE_LOST no siempre sale de vkWaitForFences: el driver lo "suprime" (log MTK_SUPPRESS_DEVICE_LOST) y se
++// ve aquí. Se registra el resultado y, si la GPU se perdió, se pasa el informe de migas (<datos>/migas).
++void Executor::query_failed(VkResult r, const char* what) {
++    static int logged = 0;
++    if (nvn::first_times(logged, 6)) NVN_LOG("vkGetQueryPoolResults (%s): %s\n", what, vk_result_name(r));
++    if (r == VK_ERROR_DEVICE_LOST) crumb_report();
++}
++
+ // El envío de f terminó (con fence_mutex_): copia sus timestamps de la GPU a los informes del juego.
+ void Executor::write_stamps(InFlight& f) {
+     const uint32_t n = static_cast<uint32_t>(f.stamps.size());
+     uint64_t ticks[kStampsPerSlot];
+-    if (vkGetQueryPoolResults(vk()->device, f.queries, 0, n, sizeof ticks, ticks, sizeof ticks[0], VK_QUERY_RESULT_64_BIT) !=
+-        VK_SUCCESS) {
++    if (const VkResult qr =
++            vkGetQueryPoolResults(vk()->device, f.queries, 0, n, sizeof ticks, ticks, sizeof ticks[0], VK_QUERY_RESULT_64_BIT);
++        qr != VK_SUCCESS) {
++        query_failed(qr, "marcas de tiempo");
+         f.stamps.clear();
+         return;
+     }
+@@ -3785,8 +3799,11 @@ void Executor::write_occlusion(InFlight& f) {
+     if (f.occl_reports.empty()) return;
+     static thread_local std::vector<uint64_t> results;
+     results.assign(std::max<uint32_t>(f.occl_used, 1), 0);
+-    if (f.occl_used && vkGetQueryPoolResults(vk()->device, f.occl, 0, f.occl_used, results.size() * sizeof(uint64_t),
+-                                             results.data(), sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) {
++    VkResult occl_result = VK_SUCCESS;
++    if (f.occl_used && (occl_result = vkGetQueryPoolResults(vk()->device, f.occl, 0, f.occl_used, results.size() * sizeof(uint64_t),
++                                                            results.data(), sizeof(uint64_t), VK_QUERY_RESULT_64_BIT)) !=
++                           VK_SUCCESS) {
++        query_failed(occl_result, "oclusión");
+         static int logged = 0;
+         if (nvn::first_times(logged, 4)) NVN_LOG("contadores de muestras: vkGetQueryPoolResults sin resultado\n");
+         f.occl_reports.clear();
+@@ -4803,6 +4820,38 @@ bool Executor::ensure_image(Texture& t, VkCommandBuffer cmd) {
+     return true;
+ }
+ 
++// BC decodificado (GPU sin textureCompressionBC) que no cabe en un trozo de staging (kStagingChunk): un nivel de 4096x4096
++// RGBA8 son 64 MB. Saltárselo dejaba la textura sin contenido. Se decodifica y se sube por tiras de filas de bloques (y por
++// cortes en las 3D): cada tira cabe en el staging y lleva su propia copia a la imagen (imageOffset.y y .z).
++// emit(tira, primera fila de bloques, filas de bloques, corte z) graba esa copia. <datos>/sin_bc_por_tiras: como antes
++// (el nivel se salta).
++enum class BcStrips { kOk, kSkipped, kStagingFull };
++
++template <class Emit>
++BcStrips decode_bc_strips(Staging& staging, BcKind bc, const uint8_t* blocks, uint32_t blocks_w, uint32_t blocks_h,
++                          uint32_t depth, uint32_t block_w, uint32_t block_h, uint32_t bytes_per_block, Emit&& emit) {
++    constexpr size_t kStripBytes = kStagingChunk / 2;
++    const size_t row_bytes = size_t{blocks_w} * block_w * block_h * bc_texel_bytes(bc);  // una fila de bloques, decodificada
++    if (!row_bytes || !blocks_w || !blocks_h || !depth) return BcStrips::kSkipped;
++    if (row_bytes > kStripBytes) {
++        NVN_LOG("fila de bloques BC decodificada de %zu bytes: no cabe en el staging\n", row_bytes);
++        return BcStrips::kSkipped;
++    }
++    const uint32_t rows_max = static_cast<uint32_t>(std::max<size_t>(1, kStripBytes / row_bytes));
++    const size_t src_row = size_t{blocks_w} * bytes_per_block, src_slice = src_row * blocks_h;
++    for (uint32_t z = 0; z < depth; z++) {
++        for (uint32_t by = 0; by < blocks_h;) {
++            const uint32_t rows = std::min(rows_max, blocks_h - by);
++            Staging::Alloc strip = staging.alloc(row_bytes * rows, 16);
++            if (!strip.data) return BcStrips::kStagingFull;
++            bc_decode_blocks(bc, blocks + size_t{z} * src_slice + size_t{by} * src_row, blocks_w, rows, 1, strip.data);
++            emit(strip, by, rows, z);
++            by += rows;
++        }
++    }
++    return BcStrips::kOk;
++}
++
+ // Sube los texels que el juego dejó en su memoria (disposición Tegra) a la imagen. Fuera de render pass.
+ void Executor::upload(Texture& t) {
+     if (t.gpu_written || !t.storage || !t.image) return;
+@@ -4900,6 +4949,9 @@ void Executor::upload(Texture& t) {
+     // que estuviera el staging.)
+     std::vector<std::pair<VkBuffer, VkBufferImageCopy>> regions;
+     const bool astc = t.vk_format >= VK_FORMAT_ASTC_4x4_UNORM_BLOCK && t.vk_format <= VK_FORMAT_ASTC_12x12_SRGB_BLOCK;
++    // GPU sin textureCompressionBC (Mali): la imagen es el formato sin comprimir y los bloques BC se decodifican aquí.
++    const FormatInfo* upload_info = format_info(t.desc.format);
++    const BcKind bc = upload_info ? static_cast<BcKind>(upload_info->bc) : kBcNone;
+     const uint32_t level_count = std::min<uint32_t>(L.levels.size(), std::max(t.desc.levels, 1));
+     const size_t slots = size_t{std::min(L.layers, t.layers)} * level_count;
+     const bool partial = t.level_hash.size() == slots && t.level_hash_image == t.image;  // ya subida: solo lo que cambió
+@@ -5016,14 +5068,49 @@ void Executor::upload(Texture& t) {
+                 }
+             }
+             if (count_zeros && zeros * 100 > linear_size / 16) astc_missing = std::max<int>(astc_missing, static_cast<int>(level));
++            Staging::Alloc copy_from = a;  // lo que se copia a la imagen: los bloques tal cual o, con bc, los texels decodificados
++            if (bc != kBcNone) {
++                const size_t decoded_size = size_t{lv.width_blocks} * L.block_w * lv.height_blocks * L.block_h *
++                                            std::max(lv.depth, 1u) * bc_texel_bytes(bc);
++                if (decoded_size > kStagingChunk) {
++                    if (NVN_FLAG("sin_bc_por_tiras")) {
++                        NVN_LOG("nivel BC de %zu bytes decodificado: no cabe en el staging\n", decoded_size);
++                        continue;
++                    }
++                    static int logged_strips = 0;
++                    if (nvn::first_times(logged_strips, 8))
++                        NVN_LOG("nivel BC de %zu bytes decodificado (%ux%u, formato 0x%x): se sube por tiras\n", decoded_size,
++                                lv.width, lv.height, t.desc.format);
++                    VkImageAspectFlags strip_aspect = t.aspect & ~VK_IMAGE_ASPECT_STENCIL_BIT;
++                    if (!strip_aspect) strip_aspect = VK_IMAGE_ASPECT_STENCIL_BIT;
++                    const BcStrips res = decode_bc_strips(
++                        *staging_, bc, a.data, lv.width_blocks, lv.height_blocks, std::max(lv.depth, 1u), L.block_w, L.block_h,
++                        bpb, [&](const Staging::Alloc& strip, uint32_t by, uint32_t rows, uint32_t z) {
++                            VkBufferImageCopy s{};
++                            s.bufferOffset = strip.offset;
++                            s.bufferRowLength = lv.width_blocks * L.block_w;
++                            s.bufferImageHeight = rows * L.block_h;
++                            s.imageSubresource = {strip_aspect, level, layer, 1};
++                            s.imageOffset = {0, static_cast<int32_t>(by * L.block_h), static_cast<int32_t>(z)};
++                            // Hasta el borde del nivel como mucho (la última fila de bloques puede pasarse en texels).
++                            s.imageExtent = {lv.width, std::min(rows * L.block_h, lv.height - std::min(lv.height, by * L.block_h)), 1};
++                            regions.emplace_back(strip.buffer, s);
++                        });
++                    if (res == BcStrips::kStagingFull) return;
++                    continue;
++                }
++                copy_from = staging_->alloc(decoded_size, 16);
++                if (!copy_from.data) return;
++                bc_decode_blocks(bc, a.data, lv.width_blocks, lv.height_blocks, std::max(lv.depth, 1u), copy_from.data);
++            }
+             VkBufferImageCopy r{};
+-            r.bufferOffset = a.offset;
++            r.bufferOffset = copy_from.offset;
+             r.bufferRowLength = lv.width_blocks * L.block_w;
+             r.bufferImageHeight = lv.height_blocks * L.block_h;
+             r.imageSubresource = {t.aspect & ~VK_IMAGE_ASPECT_STENCIL_BIT, level, layer, 1};
+             if (!r.imageSubresource.aspectMask) r.imageSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
+             r.imageExtent = {lv.width, lv.height, std::max(lv.depth, 1u)};
+-            regions.emplace_back(a.buffer, r);
++            regions.emplace_back(copy_from.buffer, r);
+         }
+     }
+     if (astc_missing >= 0) {
+@@ -7005,6 +7092,8 @@ bool Executor::apply_texel_writes(Texture& t) {
+     flush_clears(&t);  // un borrado pendiente es de antes que estas escrituras
+     const TextureLayout& L = t.layout;
+     const uint32_t bpb = L.bytes_per_block;
++    const FormatInfo* write_info = format_info(t.desc.format);
++    const BcKind bc = write_info ? static_cast<BcKind>(write_info->bc) : kBcNone;  // ver la subida completa
+     VkImageAspectFlags aspect = t.aspect & ~VK_IMAGE_ASPECT_STENCIL_BIT;
+     if (!aspect) aspect = VK_IMAGE_ASPECT_STENCIL_BIT;
+     VkMemoryBarrier before{VK_STRUCTURE_TYPE_MEMORY_BARRIER};  // lo de antes que lee o escribe la imagen
+@@ -7027,8 +7116,37 @@ bool Executor::apply_texel_writes(Texture& t) {
+             } else {
+                 deswizzle_region(lv, bpb, w.box, level, a.data, row, row * w.box.height);
+             }
++            Staging::Alloc copy_from = a;
++            if (bc != kBcNone) {
++                const size_t decoded_size = size_t{w.box.width} * L.block_w * w.box.height * L.block_h * w.box.depth * bc_texel_bytes(bc);
++                if (decoded_size > kStagingChunk) {
++                    if (NVN_FLAG("sin_bc_por_tiras")) continue;
++                    const BcStrips res = decode_bc_strips(
++                        *staging_, bc, a.data, w.box.width, w.box.height, w.box.depth, L.block_w, L.block_h, bpb,
++                        [&](const Staging::Alloc& strip, uint32_t by, uint32_t rows, uint32_t z) {
++                            VkBufferImageCopy s{};
++                            s.bufferOffset = strip.offset;
++                            s.bufferRowLength = w.box.width * L.block_w;
++                            s.bufferImageHeight = rows * L.block_h;
++                            s.imageSubresource = {aspect, w.level, w.layer + k, 1};
++                            s.imageOffset = {static_cast<int32_t>(w.box.x * L.block_w),
++                                             static_cast<int32_t>((w.box.y + by) * L.block_h), static_cast<int32_t>(w.box.z + z)};
++                            s.imageExtent = {std::min(w.box.width * L.block_w, lv.width - std::min(lv.width, w.box.x * L.block_w)),
++                                             std::min(rows * L.block_h, lv.height - std::min(lv.height, (w.box.y + by) * L.block_h)),
++                                             1};
++                            note_gpu_work();
++                            if (s.imageExtent.width && s.imageExtent.height)
++                                vkCmdCopyBufferToImage(cmd_, strip.buffer, t.image, VK_IMAGE_LAYOUT_GENERAL, 1, &s);
++                        });
++                    if (res == BcStrips::kStagingFull) return true;
++                    continue;
++                }
++                copy_from = staging_->alloc(decoded_size, 16);
++                if (!copy_from.data) return true;
++                bc_decode_blocks(bc, a.data, w.box.width, w.box.height, w.box.depth, copy_from.data);
++            }
+             VkBufferImageCopy r{};
+-            r.bufferOffset = a.offset;
++            r.bufferOffset = copy_from.offset;
+             r.bufferRowLength = w.box.width * L.block_w;
+             r.bufferImageHeight = w.box.height * L.block_h;
+             r.imageSubresource = {aspect, w.level, w.layer + k, 1};
+@@ -7040,7 +7158,7 @@ bool Executor::apply_texel_writes(Texture& t) {
+                              w.box.depth};
+             note_gpu_work();
+             if (r.imageExtent.width && r.imageExtent.height)
+-                vkCmdCopyBufferToImage(cmd_, a.buffer, t.image, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
++                vkCmdCopyBufferToImage(cmd_, copy_from.buffer, t.image, VK_IMAGE_LAYOUT_GENERAL, 1, &r);
+         }
+     }
+     VkMemoryBarrier after{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+@@ -8200,6 +8318,10 @@ VkPipeline Executor::pipeline(const cmd::Draw& d, VkRenderPass rp, Layout& l, ui
+     // no se dibuja igual) y siempre usa el índice de todo unos.
+     {
+         const VkPrimitiveTopology topology = d.primitive == 7 ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST : vk_topology(d.primitive);
++        if (topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST) {  // DEPURACIÓN: ¿el juego dibuja puntos? (partículas de brasas en Mali)
++            static int logged_points = 0;
++            if (nvn::first_times(logged_points, 6)) NVN_LOG("pipeline con topología de puntos (POINT_LIST)\n");
++        }
+         const bool strip = topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP || topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP ||
+                            topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN ||
+                            topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY ||
+diff --git a/runtime/src/nnsdk/nvn/formats.cpp b/runtime/src/nnsdk/nvn/formats.cpp
+index 62e270a..1fc9372 100644
+--- a/runtime/src/nnsdk/nvn/formats.cpp
++++ b/runtime/src/nnsdk/nvn/formats.cpp
+@@ -1,5 +1,8 @@
+ #include "nnsdk/nvn/formats.h"
+ 
++#include <vector>
++
++#include "nnsdk/nvn/bc_decode.h"
+ #include "nnsdk/nvn/nvn.h"
+ 
+ namespace nvn {
+@@ -172,14 +175,40 @@ constexpr FormatInfo kFormats[] = {
+     /* 0x9c */ {VK_FORMAT_B8G8R8A8_SRGB, 4, 1, "BGRA8_SRGB"},
+ };
+ 
++constexpr size_t kFormatCount = sizeof kFormats / sizeof kFormats[0];
++
++// La tabla para GPUs sin textureCompressionBC (ARM Mali): igual que kFormats, pero los BC1-BC7 llevan el formato sin
++// comprimir equivalente (la imagen se crea con él) y `bc` dice cómo decodificarlos al subirlos.
++const FormatInfo* decoded_table() {
++    static const std::vector<FormatInfo> table = [] {
++        std::vector<FormatInfo> t(kFormats, kFormats + kFormatCount);
++        for (FormatInfo& f : t)
++            if (const BcKind k = bc_kind(f.vk); k != kBcNone) {
++                f.vk = bc_fallback_format(f.vk);
++                f.bc = k;
++            }
++        NVN_LOG("sin textureCompressionBC: los BC1-BC7 se decodifican en la CPU (bc_decode)\n");
++        return t;
++    }();
++    return table.data();
++}
++
++bool bc_supported() {
++    static const bool supported = [] {
++        const VkContext* c = vk();
++        return !c || c->bc_supported;  // sin contexto, como siempre
++    }();
++    return supported;
++}
++
+ }  // namespace
+ 
+ const FormatInfo* format_info(int nvn_format) {
+-    if (nvn_format < 0 || nvn_format >= static_cast<int>(sizeof kFormats / sizeof kFormats[0])) {
++    if (nvn_format < 0 || nvn_format >= static_cast<int>(kFormatCount)) {
+         NVN_LOG("formato 0x%x sin mapear\n", nvn_format);
+         return nullptr;
+     }
+-    return &kFormats[nvn_format];
++    return bc_supported() ? &kFormats[nvn_format] : &decoded_table()[nvn_format];
+ }
+ 
+ }  // namespace nvn
+diff --git a/runtime/src/nnsdk/nvn/formats.h b/runtime/src/nnsdk/nvn/formats.h
+index 697bbaf..680f572 100644
+--- a/runtime/src/nnsdk/nvn/formats.h
++++ b/runtime/src/nnsdk/nvn/formats.h
+@@ -20,6 +20,9 @@ struct FormatInfo {
+     // (RGBA4 = A4B4G4R4 de Vulkan: medido en PC079402_BODY_SHY, una textura gris con el alfa en el nibble alto, bits 12-15;
+     // VK_FORMAT_R4G4B4A4_UNORM_PACK16 lee R de esos bits). {0} = identidad. El ejecutor lo compone con el swizzle de la vista.
+     uint8_t swz[4] = {0, 0, 0, 0};
++    // BcKind (bc_decode.h) si es un BC1-BC7 en una GPU sin textureCompressionBC: `vk` ya es el formato sin comprimir y la
++    // subida decodifica los bloques en la CPU. `bytes` y `block` siguen siendo los del juego (diseño en memoria). 0 = nada.
++    uint8_t bc = 0;
+     bool has_swizzle() const { return swz[0] != 0; }
+     uint32_t block_height() const { return block_h ? block_h : block; }
+ };
+diff --git a/runtime/src/nnsdk/nvn/program.cpp b/runtime/src/nnsdk/nvn/program.cpp
+index 43a7bf9..579f815 100644
+--- a/runtime/src/nnsdk/nvn/program.cpp
++++ b/runtime/src/nnsdk/nvn/program.cpp
+@@ -335,6 +335,22 @@ bool translate_stage(nvn::ProgramStage& out, uint64_t previous_stores = ~0ull, i
+         options.subgroup_size = c->subgroup.subgroupSize;
+         options.subgroup_stages = c->subgroup.supportedStages;
+         options.subgroup_operations = c->subgroup.supportedOperations;
++        // Subgrupo más pequeño que el warp de 32 de Maxwell (ARM Mali: 16): Eden da por hecho subgrupo >= warp, así que los votos,
++        // ballots y shuffles de los compute que cuentan con 32 carriles ven solo la mitad. Es la causa que se sospecha del
++        // cuelgue de algunos compute en la GPU (p. ej. partículas de escenas pesadas). Con subgrupo < 32 se desactivan por
++        // defecto: sin votos ni ballot, como una GPU sin ellos (Eden usa su alternativa sin subgrupos; el resultado es
++        // aproximado pero no espera a carriles que no existen). <datos>/con_votos_subgrupo al traducir (al arrancar): como
++        // antes, con votos y ballot (la antigua <datos>/sin_votos_subgrupo ya no hace falta).
++        if (c->subgroup.subgroupSize < 32) {
++            static bool warned = false;
++            if (!warned) {
++                warned = true;
++                NVN_LOG("subgrupo de %u carriles (< warp de 32 de Maxwell): sin votos ni ballot en los shaders "
++                        "(<datos>/con_votos_subgrupo los vuelve a activar)\n", c->subgroup.subgroupSize);
++            }
++            constexpr uint32_t kVoteBallot = 0x2 | 0x8;  // VK_SUBGROUP_FEATURE_VOTE_BIT | VK_SUBGROUP_FEATURE_BALLOT_BIT
++            if (!NVN_FLAG("con_votos_subgrupo")) options.subgroup_operations &= ~kVoteBallot;
++        }
+         // Como Eden con el driver propietario de Qualcomm (vendorID 0x5143): shuffle con índice dinámico emulado.
+         // <datos>/sin_shuffle_qualcomm al traducir (al arrancar): el OpGroupNonUniformShuffle de siempre.
+         options.broken_subgroup_shuffle = c->props.vendorID == 0x5143 && !NVN_FLAG("sin_shuffle_qualcomm");
+diff --git a/runtime/src/nnsdk/nvn/vk.cpp b/runtime/src/nnsdk/nvn/vk.cpp
+index 2bb7fc3..4187488 100644
+--- a/runtime/src/nnsdk/nvn/vk.cpp
++++ b/runtime/src/nnsdk/nvn/vk.cpp
+@@ -179,6 +179,7 @@ bool create(VkContext& c) {
+     VkPhysicalDeviceFeatures features{};
+     vkGetPhysicalDeviceFeatures(c.gpu, &features);
+     features.robustBufferAccess = VK_FALSE;
++    c.bc_supported = features.textureCompressionBC == VK_TRUE;
+     c.logic_op = features.logicOp == VK_TRUE;  // va encendida con el resto (pEnabledFeatures = features)
+     // DEPURACIÓN: <datos>/robusto al arrancar: con robustBufferAccess (los accesos fuera de un buffer devuelven 0, como
+     // los cbuf de Maxwell, en vez de leer memoria cualquiera).
+diff --git a/runtime/src/nnsdk/nvn/vk.h b/runtime/src/nnsdk/nvn/vk.h
+index 2b2f415..c80821d 100644
+--- a/runtime/src/nnsdk/nvn/vk.h
++++ b/runtime/src/nnsdk/nvn/vk.h
+@@ -33,6 +33,9 @@ struct VkContext {
+     // logicOp (feature del núcleo): las operaciones lógicas de nvnColorStateSetLogicOp (Xenoblade: OR en las máscaras de
+     // luces por píxel, RG32UI). Sin ella las pipelines salen sin operación lógica, como antes.
+     bool logic_op = false;
++    // textureCompressionBC (feature del núcleo). Sin ella (ARM Mali) las texturas BC1-BC7 se decodifican en la CPU a un formato
++    // sin comprimir (bc_decode.h, formats.cpp). Por defecto true: sin contexto Vulkan no se cambia nada.
++    bool bc_supported = true;
+     uint32_t max_custom_border_samplers = 0;
+     // VK_KHR_draw_indirect_count: los multi-draw de NVN con el número de draws en la GPU (nulos sin la extensión).
+     PFN_vkCmdDrawIndexedIndirectCountKHR draw_indexed_indirect_count = nullptr;
+diff --git a/tools/tests/bc_decode_test.cpp b/tools/tests/bc_decode_test.cpp
+new file mode 100644
+index 0000000..cfa875b
+--- /dev/null
++++ b/tools/tests/bc_decode_test.cpp
+@@ -0,0 +1,85 @@
++// Prueba de bc_decode (sin Vulkan ni Android). Compilar con g++ -std=c++17 -I runtime/src -I <headers vulkan>,
++// tools/tests/bc_decode_test.cpp y runtime/src/nnsdk/nvn/bc_decode.cpp; luego ejecutar el binario.
++#include <cstdio>
++#include <cstring>
++#include <vector>
++
++#include "nnsdk/nvn/bc_decode.h"
++
++using namespace nvn;
++static int fails = 0;
++#define CHECK(c) do { if (!(c)) { printf("FALLO linea %d: %s\n", __LINE__, #c); fails++; } } while (0)
++
++static void bc1_solid(uint8_t* b, uint16_t c0) {  // color0 = c0, color1 = 0, todos los índices a 0
++    memset(b, 0, 8);
++    b[0] = c0 & 0xff; b[1] = c0 >> 8;
++}
++
++int main() {
++    // Mapa de formatos
++    CHECK(bc_fallback_format(VK_FORMAT_BC7_SRGB_BLOCK) == VK_FORMAT_R8G8B8A8_SRGB);
++    CHECK(bc_fallback_format(VK_FORMAT_BC1_RGB_UNORM_BLOCK) == VK_FORMAT_R8G8B8A8_UNORM);
++    CHECK(bc_fallback_format(VK_FORMAT_BC4_UNORM_BLOCK) == VK_FORMAT_R8_UNORM);
++    CHECK(bc_fallback_format(VK_FORMAT_BC4_SNORM_BLOCK) == VK_FORMAT_R8_SNORM);
++    CHECK(bc_fallback_format(VK_FORMAT_BC5_SNORM_BLOCK) == VK_FORMAT_R8G8_SNORM);
++    CHECK(bc_fallback_format(VK_FORMAT_BC6H_UFLOAT_BLOCK) == VK_FORMAT_R16G16B16A16_SFLOAT);
++    CHECK(bc_fallback_format(VK_FORMAT_R8G8B8A8_UNORM) == VK_FORMAT_UNDEFINED);
++    CHECK(bc_kind(VK_FORMAT_ASTC_6x6_UNORM_BLOCK) == kBcNone);
++    CHECK(bc_texel_bytes(kBc6S) == 8 && bc_texel_bytes(kBc5U) == 2 && bc_texel_bytes(kBc4U) == 1 && bc_texel_bytes(kBc7) == 4);
++
++    // BC1 2x2 bloques (8x8 texels): rojo, verde / azul, blanco -> comprueba colocación y pitch.
++    uint8_t blocks[4 * 8];
++    bc1_solid(blocks + 0, 0xF800); bc1_solid(blocks + 8, 0x07E0); bc1_solid(blocks + 16, 0x001F); bc1_solid(blocks + 24, 0xFFFF);
++    std::vector<uint8_t> out(8 * 8 * 4, 0xAA);
++    bc_decode_blocks(kBc1, blocks, 2, 2, 1, out.data());
++    auto px = [&](int x, int y) { return &out[(y * 8 + x) * 4]; };
++    CHECK(px(0, 0)[0] == 255 && px(0, 0)[1] == 0 && px(0, 0)[2] == 0 && px(0, 0)[3] == 255);
++    CHECK(px(3, 3)[0] == 255 && px(3, 3)[3] == 255);
++    CHECK(px(4, 0)[0] == 0 && px(4, 0)[1] == 255 && px(4, 0)[2] == 0);
++    CHECK(px(7, 3)[1] == 255);
++    CHECK(px(0, 4)[2] == 255 && px(0, 4)[0] == 0);
++    CHECK(px(7, 7)[0] == 255 && px(7, 7)[1] == 255 && px(7, 7)[2] == 255);
++
++    // BC1 sin alfa: modo de 3 colores con el índice 3 (transparente en RGBA) sale opaco.
++    uint8_t tri[8] = {0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};  // color0 < color1, índices = 3
++    uint8_t o1[64], o2[64];
++    bc_decode_blocks(kBc1, tri, 1, 1, 1, o1);
++    bc_decode_blocks(kBc1Rgb, tri, 1, 1, 1, o2);
++    CHECK(o1[3] == 0);    // BC1 RGBA: transparente
++    CHECK(o2[3] == 255);  // BC1 RGB: opaco
++
++    // BC4 sin signo: alpha0 = 200, alpha1 = 0, índices 0 -> todo 200. 2 bloques en una fila.
++    uint8_t b4[16] = {200, 0, 0, 0, 0, 0, 0, 0, 90, 0, 0, 0, 0, 0, 0, 0};
++    uint8_t o4[8 * 4];
++    bc_decode_blocks(kBc4U, b4, 2, 1, 1, o4);
++    CHECK(o4[0] == 200 && o4[3] == 200 && o4[3 * 8 + 3] == 200);
++    CHECK(o4[4] == 90 && o4[3 * 8 + 7] == 90);
++
++    // BC4 con signo: alpha0 = 100 (int8) -> 100.
++    uint8_t b4s[8] = {100, 0, 0, 0, 0, 0, 0, 0}, o4s[16];
++    bc_decode_blocks(kBc4S, b4s, 1, 1, 1, o4s);
++    CHECK((int8_t)o4s[0] == 100);
++
++    // BC5: R = 100 (primer bloque), G = 50 (segundo).
++    uint8_t b5[16] = {100, 0, 0, 0, 0, 0, 0, 0, 50, 0, 0, 0, 0, 0, 0, 0}, o5[32];
++    bc_decode_blocks(kBc5U, b5, 1, 1, 1, o5);
++    CHECK(o5[0] == 100 && o5[1] == 50 && o5[2 * 4 * 3 + 6] == 100 && o5[2 * 4 * 3 + 7] == 50);
++
++    // BC6H / BC7: bloque de ceros no revienta; BC6H deja el alfa en 1.0 (0x3c00).
++    uint8_t z[16] = {}, o6[4 * 4 * 8], o7[4 * 4 * 4];
++    bc_decode_blocks(kBc6U, z, 1, 1, 1, o6);
++    uint16_t h[4 * 4 * 4];
++    memcpy(h, o6, sizeof h);
++    for (int i = 0; i < 16; i++) CHECK(h[i * 4 + 3] == 0x3c00);
++    bc_decode_blocks(kBc7, z, 1, 1, 1, o7);
++
++    // Profundidad 2 (3D): el segundo corte va después del primero.
++    uint8_t d2[16];
++    bc1_solid(d2, 0xF800); bc1_solid(d2 + 8, 0x07E0);
++    uint8_t o3d[2 * 4 * 4 * 4];
++    bc_decode_blocks(kBc1, d2, 1, 1, 2, o3d);
++    CHECK(o3d[0] == 255 && o3d[4 * 4 * 4 + 1] == 255);
++
++    printf(fails ? "bc_decode: %d fallos\n" : "bc_decode: todo bien\n", fails);
++    return fails != 0;
++}
