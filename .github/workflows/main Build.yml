@@ -13,9 +13,16 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - name: Ekstrak zip source (kalau ada)
+        run: |
+          if [ -f resonance-recomp-mali-ready.zip ]; then
+            mkdir -p extracted
+            unzip -q -o resonance-recomp-mali-ready.zip -d extracted
+            echo "Zip diekstrak ke extracted/"
+          fi
       - name: Cari folder proyek
         run: |
-          S=$(find . -maxdepth 3 -path ./.git -prune -o -name setup.sh -path '*/tools/setup.sh' -print | head -1)
+          S=$(find . -maxdepth 5 -path ./.git -prune -o -name setup.sh -path '*/tools/setup.sh' -print | head -1)
           [ -n "$S" ] || { echo "tools/setup.sh tidak ditemukan di repo. Isi repo:"; ls -la; exit 1; }
           D=$(dirname "$(dirname "$S")")
           echo "Folder proyek: $D"
