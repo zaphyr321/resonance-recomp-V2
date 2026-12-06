@@ -22,12 +22,7 @@ jobs:
           path: src
       - name: Terapkan patch Mali
         working-directory: src
-        run: |
-      - name: Terapkan patch Mali
-        working-directory: src
-        run: |
-          unzip -o ../patchrepo/Mali-patch-resonance-recomp.zip -d ../patchzip
-          git apply --whitespace=nowarn ../patchzip/mali-bc-fallback.patch
+        run: git apply --whitespace=nowarn ../patchrepo/mali.patch
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -48,3 +43,4 @@ jobs:
           name: resonanceport
           path: src/build/resonanceport.apk
           if-no-files-found: error
+          
