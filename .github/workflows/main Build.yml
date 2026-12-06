@@ -15,11 +15,11 @@ jobs:
       - uses: actions/checkout@v4
       - name: Ekstrak zip source (kalau ada)
         run: |
-          if [ -f resonance-recomp-mali-ready (2).zip ]; then
-            mkdir -p extracted
-            unzip -q -o resonance-recomp-mali-ready (2).zip -d extracted
-            echo "Zip diekstrak ke extracted/"
-          fi
+          mkdir -p extracted
+          find . -maxdepth 1 -iname '*mali-ready*.zip' -print0 | sort -z | tail -z -n 1 | while IFS= read -r -d '' Z; do
+            echo "Ekstrak: $Z"
+            unzip -q -o "$Z" -d extracted
+          done 
       - name: Cari folder proyek
         run: |
           S=$(find . -maxdepth 5 -path ./.git -prune -o -name setup.sh -path '*/tools/setup.sh' -print | head -1)
