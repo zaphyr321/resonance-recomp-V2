@@ -15,7 +15,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Ekstrak zip source (kalau ada)
         run: |
-          if [ -f resonance-recomp-mali-ready.zip ]; then
+          if [ -f resonance-recomp-mali-ready (2).zip ]; then
             mkdir -p extracted
             unzip -q -o resonance-recomp-mali-ready.zip -d extracted
             echo "Zip diekstrak ke extracted/"
