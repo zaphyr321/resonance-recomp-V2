@@ -13,16 +13,13 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-        with:
-          path: patchrepo
-      - uses: actions/checkout@v4
-        with:
-          repository: iamwilmar/resonance-recomp
-          ref: d9aa849869d12da572b79f4646b64f85cf7b0463
-          path: src
-      - name: Terapkan patch Mali
-        working-directory: src
-        run: git apply --whitespace=nowarn ../patchrepo/mali.patch
+      - name: Cari folder proyek
+        run: |
+          S=$(find . -maxdepth 3 -path ./.git -prune -o -name setup.sh -path '*/tools/setup.sh' -print | head -1)
+          [ -n "$S" ] || { echo "tools/setup.sh tidak ditemukan di repo. Isi repo:"; ls -la; exit 1; }
+          D=$(dirname "$(dirname "$S")")
+          echo "Folder proyek: $D"
+          echo "PROJ=$D" >> "$GITHUB_ENV"
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -33,14 +30,14 @@ jobs:
           yes | "$SDKM" --licenses > /dev/null || true
           "$SDKM" "ndk;28.2.13676358" "build-tools;35.0.0" "platforms;android-33" > /dev/null
       - name: Third-party sources
-        working-directory: src
+        working-directory: ${{ env.PROJ }}
         run: bash tools/setup.sh
       - name: Build APK
-        working-directory: src
+        working-directory: ${{ env.PROJ }}
         run: bash tools/build_apk.sh
       - uses: actions/upload-artifact@v4
         with:
           name: resonanceport
-          path: src/build/resonanceport.apk
+          path: ${{ env.PROJ }}/build/resonanceport.apk
           if-no-files-found: error
           
