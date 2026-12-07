@@ -43,7 +43,8 @@ jobs:
               s = open(p, encoding="utf-8").read()
               has_diag = "diag partículas" in s
               has_maps = "diag mapas" in s
-              if has_diag and has_maps:
+              has_shim = "diag shim" in s
+              if has_diag and has_maps and has_shim:
                   print("::notice::patch diagnostik sudah ada, dilewati")
                   return
               m = re.search(r'NVN_LOG\("features:[^;]*?vertexPipelineStoresAndAtomics[^;]*?\);\n', s, re.S)
@@ -102,19 +103,85 @@ jobs:
                       "    }",
                   ]
                   add += "\n".join(B2) + "\n"
+              if not has_shim:
+                  B3 = [
+                      "    // Diagnostico del shim de driver: estado de gpu_driver y los mensajes del propio proceso en logcat.",
+                      "    {",
+                      "        char shim_pkg[128] = {0};",
+                      '        FILE* shim_cf = fopen("/proc/self/cmdline", "r");',
+                      "        if (shim_cf) {",
+                      "            size_t shim_n = fread(shim_pkg, 1, sizeof shim_pkg - 1, shim_cf);",
+                      "            shim_pkg[shim_n] = 0;",
+                      "            fclose(shim_cf);",
+                      "        }",
+                      "        char shim_dir[320];",
+                      '        snprintf(shim_dir, sizeof shim_dir, "/data/data/%s/files/gpu_driver", shim_pkg);',
+                      "        char shim_path[400];",
+                      '        snprintf(shim_path, sizeof shim_path, "%s/selected", shim_dir);',
+                      "        char shim_sel[128] = {0};",
+                      "        bool shim_read = false;",
+                      '        FILE* shim_sf = fopen(shim_path, "r");',
+                      "        if (shim_sf) {",
+                      "            size_t shim_n = fread(shim_sel, 1, sizeof shim_sel - 1, shim_sf);",
+                      "            shim_sel[shim_n] = 0;",
+                      "            fclose(shim_sf);",
+                      "            shim_read = true;",
+                      "            for (size_t shim_i = 0; shim_sel[shim_i]; shim_i++)",
+                      "                if (shim_sel[shim_i] == '\\n' || shim_sel[shim_i] == '\\r') { shim_sel[shim_i] = 0; break; }",
+                      "        }",
+                      '        NVN_LOG("diag shim: paquete \'%s\', selected \'%s\' (%s), no_custom_driver %d' + NL + '", shim_pkg, shim_sel,',
+                      '                shim_read ? "leido" : "NO existe", access("/sdcard/NieR/no_custom_driver", F_OK) == 0 ? 1 : 0);',
+                      "        if (shim_sel[0]) {",
+                      '            snprintf(shim_path, sizeof shim_path, "%s/%s", shim_dir, shim_sel);',
+                      "            DIR* shim_d = opendir(shim_path);",
+                      "            if (!shim_d) {",
+                      '                NVN_LOG("diag shim: no se puede abrir la carpeta %s' + NL + '", shim_path);',
+                      "            } else {",
+                      "                while (dirent* shim_e = readdir(shim_d)) {",
+                      "                    if (shim_e->d_name[0] == '.') continue;",
+                      "                    char shim_f[480];",
+                      '                    snprintf(shim_f, sizeof shim_f, "%s/%s", shim_path, shim_e->d_name);',
+                      "                    struct stat shim_st;",
+                      "                    long long shim_size = stat(shim_f, &shim_st) == 0 ? (long long)shim_st.st_size : -1;",
+                      '                    NVN_LOG("diag shim: archivo %s (%lld bytes)' + NL + '", shim_e->d_name, shim_size);',
+                      "                }",
+                      "                closedir(shim_d);",
+                      "            }",
+                      "        }",
+                      '        FILE* shim_lg = popen("logcat -d -v brief 2>&1", "r");',
+                      "        if (!shim_lg) {",
+                      '            NVN_LOG("diag shim: no se pudo ejecutar logcat' + NL + '");',
+                      "        } else {",
+                      "            char shim_ln[400];",
+                      "            int shim_shown = 0;",
+                      "            while (fgets(shim_ln, sizeof shim_ln, shim_lg)) {",
+                      '                if (strstr(shim_ln, "vkshim") || strstr(shim_ln, "adrenotools") || strstr(shim_ln, "hook_android") || strstr(shim_ln, "driver \'") ||',
+                      '                    strstr(shim_ln, "driver kustom") || strstr(shim_ln, "driver sistem") || strstr(shim_ln, "libraryName") || strstr(shim_ln, "meta.json") ||',
+                      '                    strstr(shim_ln, "library driver") || strstr(shim_ln, "linkernsbypass")) {',
+                      "                    if (shim_shown < 40) {",
+                      "                        size_t shim_n = strlen(shim_ln);",
+                      "                        if (shim_n && shim_ln[shim_n - 1] == '\\n') shim_ln[shim_n - 1] = 0;",
+                      '                        NVN_LOG("diag shim logcat: %s' + NL + '", shim_ln);',
+                      "                    }",
+                      "                    shim_shown++;",
+                      "                }",
+                      "            }",
+                      "            pclose(shim_lg);",
+                      '            NVN_LOG("diag shim: %d lineas de logcat relevantes' + NL + '", shim_shown);',
+                      "        }",
+                      "    }",
+                  ]
+                  add += "\n".join(B3) + "\n"
               if not add:
                   print("::notice::tidak ada blok yang bisa disisipkan")
                   return
               shutil.copy(p, p + ".sin_diag")
               s = s[:m.end()] + add + s[m.end():]
-              if not re.search(r'#include\s*<cstdio>', s):
-                  first = re.search(r'^#include[^\n]*\n', s, re.M)
-                  if first:
-                      s = s[:first.start()] + "#include <cstdio>\n" + s[first.start():]
-              if not re.search(r'#include\s*<cstring>', s):
-                  first = re.search(r'^#include[^\n]*\n', s, re.M)
-                  if first:
-                      s = s[:first.start()] + "#include <cstring>\n" + s[first.start():]
+              for inc in ("cstdio", "cstring", "cstdlib", "dirent.h", "sys/stat.h", "unistd.h"):
+                  if not re.search(r'#include\s*<' + re.escape(inc) + r'>', s):
+                      first = re.search(r'^#include[^\n]*\n', s, re.M)
+                      if first:
+                          s = s[:first.start()] + "#include <" + inc + ">\n" + s[first.start():]
               open(p, "w", encoding="utf-8").write(s)
               print("::notice::patch diagnostik diterapkan di " + p)
 
