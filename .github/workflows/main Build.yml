@@ -19,7 +19,7 @@ jobs:
           find . -maxdepth 1 -iname '*mali-ready*.zip' -print0 | sort -z | tail -z -n 1 | while IFS= read -r -d '' Z; do
             echo "Ekstrak: $Z"
             unzip -q -o "$Z" -d extracted
-          done 
+          done
       - name: Cari folder proyek
         run: |
           S=$(find . -maxdepth 5 -path ./.git -prune -o -name setup.sh -path '*/tools/setup.sh' -print | head -1)
@@ -27,6 +27,62 @@ jobs:
           D=$(dirname "$(dirname "$S")")
           echo "Folder proyek: $D"
           echo "PROJ=$D" >> "$GITHUB_ENV"
+      - name: Patch diagnostik partikel (universal, tidak pernah membuat job merah)
+        continue-on-error: true
+        working-directory: ${{ env.PROJ }}
+        run: |
+          python3 - <<'PY' || true
+          import re, shutil, sys, glob
+
+          def main():
+              cands = glob.glob("runtime/src/nnsdk/nvn/vk.cpp") or glob.glob("**/nnsdk/nvn/vk.cpp", recursive=True)
+              if not cands:
+                  print("::notice::vk.cpp tidak ditemukan, patch diagnostik dilewati")
+                  return
+              p = cands[0]
+              s = open(p, encoding="utf-8").read()
+              if "diag partículas" in s:
+                  print("::notice::patch diagnostik sudah ada, dilewati")
+                  return
+              m = re.search(r'NVN_LOG\("features:[^;]*?vertexPipelineStoresAndAtomics[^;]*?\);\n', s, re.S)
+              if not m:
+                  print("::notice::anchor 'features:' tidak ditemukan, patch dilewati")
+                  return
+              head = s[:m.start()]
+              if not re.search(r'std::vector<VkExtensionProperties>\s+exts\b', head) or not re.search(r'VkPhysicalDeviceFeatures\s+features\b', head):
+                  print("::notice::variabel exts/features tidak ada di lingkup, patch dilewati")
+                  return
+              NL = "\\n"  # newline literal di dalam string C++
+              BLOCK = [
+                  "    // Diagnostico de particulas (parche universal): geometry/tess y transform feedback nativo.",
+                  "    {",
+                  "        auto has_ext_diag = [&](const char* name) {",
+                  "            for (const VkExtensionProperties& e : exts)",
+                  "                if (strcmp(e.extensionName, name) == 0) return 1;",
+                  "            return 0;",
+                  "        };",
+                  '        NVN_LOG("diag partículas: VK_EXT_transform_feedback %d, VK_EXT_conditional_rendering %d, VK_EXT_line_rasterization %d, "',
+                  '                "VK_EXT_primitive_topology_list_restart %d, VK_EXT_provoking_vertex %d; geometry %d, tess %d, vertex stores %d' + NL + '",',
+                  '                has_ext_diag("VK_EXT_transform_feedback"), has_ext_diag("VK_EXT_conditional_rendering"),',
+                  '                has_ext_diag("VK_EXT_line_rasterization"), has_ext_diag("VK_EXT_primitive_topology_list_restart"),',
+                  '                has_ext_diag("VK_EXT_provoking_vertex"), (int)features.geometryShader, (int)features.tessellationShader,',
+                  "                (int)features.vertexPipelineStoresAndAtomics);",
+                  "        if (!features.vertexPipelineStoresAndAtomics)",
+                  '            NVN_LOG("diag partículas: AVISO sin escrituras en el vertex shader: el transform feedback emulado no captura' + NL + '");',
+                  "    }",
+              ]
+              block = "\n".join(BLOCK) + "\n"
+              shutil.copy(p, p + ".sin_diag")
+              open(p, "w", encoding="utf-8").write(s[:m.end()] + block + s[m.end():])
+              print("::notice::patch diagnostik diterapkan di " + p)
+
+          try:
+              main()
+          except Exception as e:
+              print("::warning::patch diagnostik gagal (" + repr(e) + "), build jalan tanpa patch")
+          sys.exit(0)
+          PY
+          exit 0
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -41,10 +97,19 @@ jobs:
         run: bash tools/setup.sh
       - name: Build APK
         working-directory: ${{ env.PROJ }}
-        run: bash tools/build_apk.sh
+        run: |
+          if ! bash tools/build_apk.sh; then
+            B=$(find runtime -name 'vk.cpp.sin_diag' | head -1)
+            if [ -n "$B" ]; then
+              echo "::warning::Build gagal dengan patch diagnostik; diulang tanpa patch"
+              cp "$B" "${B%.sin_diag}"
+              bash tools/build_apk.sh
+            else
+              exit 1
+            fi
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: resonanceport
           path: ${{ env.PROJ }}/build/resonanceport.apk
           if-no-files-found: error
-          
