@@ -44,7 +44,8 @@ jobs:
               has_diag = "diag partículas" in s
               has_maps = "diag mapas" in s
               has_shim = "diag shim" in s
-              if has_diag and has_maps and has_shim:
+              has_dlo = "diag dlopen" in s
+              if has_diag and has_maps and has_shim and has_dlo:
                   print("::notice::patch diagnostik sudah ada, dilewati")
                   return
               m = re.search(r'NVN_LOG\("features:[^;]*?vertexPipelineStoresAndAtomics[^;]*?\);\n', s, re.S)
@@ -172,12 +173,85 @@ jobs:
                       "    }",
                   ]
                   add += "\n".join(B3) + "\n"
+              if not has_dlo:
+                  B4 = [
+                      "    // Diagnostico de carga del driver kustom: meta.json, estado de linkernsbypass y dlopen directo con su error.",
+                      "    {",
+                      "        char dlo_pkg[128] = {0};",
+                      '        FILE* dlo_cf = fopen("/proc/self/cmdline", "r");',
+                      "        if (dlo_cf) {",
+                      "            size_t dlo_n = fread(dlo_pkg, 1, sizeof dlo_pkg - 1, dlo_cf);",
+                      "            dlo_pkg[dlo_n] = 0;",
+                      "            fclose(dlo_cf);",
+                      "        }",
+                      "        char dlo_dir[320];",
+                      '        snprintf(dlo_dir, sizeof dlo_dir, "/data/data/%s/files/gpu_driver", dlo_pkg);',
+                      "        char dlo_p[520];",
+                      '        snprintf(dlo_p, sizeof dlo_p, "%s/selected", dlo_dir);',
+                      "        char dlo_sel[128] = {0};",
+                      '        FILE* dlo_sf = fopen(dlo_p, "r");',
+                      "        if (dlo_sf) {",
+                      "            size_t dlo_n = fread(dlo_sel, 1, sizeof dlo_sel - 1, dlo_sf);",
+                      "            dlo_sel[dlo_n] = 0;",
+                      "            fclose(dlo_sf);",
+                      "            for (size_t dlo_i = 0; dlo_sel[dlo_i]; dlo_i++)",
+                      "                if (dlo_sel[dlo_i] == '\\n' || dlo_sel[dlo_i] == '\\r') { dlo_sel[dlo_i] = 0; break; }",
+                      "        }",
+                      "        if (dlo_sel[0]) {",
+                      '            snprintf(dlo_p, sizeof dlo_p, "%s/%s/meta.json", dlo_dir, dlo_sel);',
+                      "            char dlo_meta[700] = {0};",
+                      '            FILE* dlo_mf = fopen(dlo_p, "r");',
+                      "            if (dlo_mf) {",
+                      "                size_t dlo_n = fread(dlo_meta, 1, sizeof dlo_meta - 1, dlo_mf);",
+                      "                dlo_meta[dlo_n] = 0;",
+                      "                fclose(dlo_mf);",
+                      "                for (size_t dlo_i = 0; dlo_meta[dlo_i]; dlo_i++)",
+                      "                    if (dlo_meta[dlo_i] == '\\n' || dlo_meta[dlo_i] == '\\r' || dlo_meta[dlo_i] == '\\t') dlo_meta[dlo_i] = ' ';",
+                      '                NVN_LOG("diag dlopen: meta.json: %s' + NL + '", dlo_meta);',
+                      "            }",
+                      "            char dlo_lib[200] = {0};",
+                      '            const char* dlo_k = strstr(dlo_meta, "libraryName");',
+                      "            if (dlo_k) {",
+                      "                const char* dlo_c = strchr(dlo_k + 11, ':');",
+                      "                const char* dlo_q1 = dlo_c ? strchr(dlo_c, '\"') : nullptr;",
+                      "                const char* dlo_q2 = dlo_q1 ? strchr(dlo_q1 + 1, '\"') : nullptr;",
+                      "                if (dlo_q1 && dlo_q2 && dlo_q2 - dlo_q1 - 1 < (long)sizeof dlo_lib) {",
+                      "                    memcpy(dlo_lib, dlo_q1 + 1, dlo_q2 - dlo_q1 - 1);",
+                      "                    dlo_lib[dlo_q2 - dlo_q1 - 1] = 0;",
+                      "                }",
+                      "            }",
+                      "            typedef int (*dlo_status_fn)(void);",
+                      "            dlo_status_fn dlo_st = (dlo_status_fn)dlsym(RTLD_DEFAULT, \"linkernsbypass_load_status\");",
+                      "            if (!dlo_st) {",
+                      '                void* dlo_h = dlopen("libvkshim.so", RTLD_NOW | RTLD_NOLOAD);',
+                      "                if (dlo_h) dlo_st = (dlo_status_fn)dlsym(dlo_h, \"linkernsbypass_load_status\");",
+                      "            }",
+                      '            if (dlo_st) NVN_LOG("diag dlopen: linkernsbypass_load_status = %d' + NL + '", dlo_st());',
+                      '            else NVN_LOG("diag dlopen: linkernsbypass_load_status no encontrado' + NL + '");',
+                      "            if (dlo_lib[0]) {",
+                      '                snprintf(dlo_p, sizeof dlo_p, "%s/%s/%s", dlo_dir, dlo_sel, dlo_lib);',
+                      '                NVN_LOG("diag dlopen: probando dlopen directo de %s' + NL + '", dlo_p);',
+                      "                void* dlo_drv = dlopen(dlo_p, RTLD_LAZY | RTLD_LOCAL);",
+                      "                if (dlo_drv) {",
+                      '                    NVN_LOG("diag dlopen: dlopen directo OK' + NL + '");',
+                      "                    dlclose(dlo_drv);",
+                      "                } else {",
+                      "                    const char* dlo_err = dlerror();",
+                      '                    NVN_LOG("diag dlopen: dlopen directo FALLO: %s' + NL + '", dlo_err ? dlo_err : "(sin mensaje)");',
+                      "                }",
+                      "            } else {",
+                      '                NVN_LOG("diag dlopen: no se pudo leer libraryName de meta.json' + NL + '");',
+                      "            }",
+                      "        }",
+                      "    }",
+                  ]
+                  add += "\n".join(B4) + "\n"
               if not add:
                   print("::notice::tidak ada blok yang bisa disisipkan")
                   return
               shutil.copy(p, p + ".sin_diag")
               s = s[:m.end()] + add + s[m.end():]
-              for inc in ("cstdio", "cstring", "cstdlib", "dirent.h", "sys/stat.h", "unistd.h"):
+              for inc in ("cstdio", "cstring", "cstdlib", "dirent.h", "sys/stat.h", "unistd.h", "dlfcn.h"):
                   if not re.search(r'#include\s*<' + re.escape(inc) + r'>', s):
                       first = re.search(r'^#include[^\n]*\n', s, re.M)
                       if first:
@@ -222,4 +296,3 @@ jobs:
           name: resonanceport
           path: ${{ env.PROJ }}/build/resonanceport.apk
           if-no-files-found: error
-          
