@@ -321,7 +321,7 @@ jobs:
           PY
       - uses: actions/upload-artifact@v4
         with:
-          name: resonanceport
-          path: ${{ env.PROJ }}/build/resonanceport.apk
+          name: resonanceport-shim
+          path: ${{ env.PROJ }}/build/resonanceport-shim.apk
           if-no-files-found: error
            - 
