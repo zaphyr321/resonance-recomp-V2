@@ -291,8 +291,29 @@ jobs:
               exit 1
             fi
           fi
+      - name: Shim libvkshim (swap libvulkan.so -> libvkshim.so)
+        working-directory: ${{ env.PROJ }}
+        run: |
+          NDKBIN="$ANDROID_HOME/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          "$NDKBIN/aarch64-linux-android21-clang" -shared -fPIC -O2 -o libvkshim.so "$GITHUB_WORKSPACE/shim/vkshim.c" -llog -ldl
+          python3 - <<'PY'
+          import zipfile
+          so = open("libvkshim.so", "rb").read()
+          zin = zipfile.ZipFile("build/resonanceport.apk")
+          zout = zipfile.ZipFile("build/resonanceport-shim.apk", "w", zipfile.ZIP_DEFLATED)
+          for it in zin.infolist():
+              data = zin.read(it.filename)
+              if it.filename == "lib/arm64-v8a/libnnsdk.so":
+                  n = data.count(b"libvulkan.so\x00")
+                  assert n == 1, n
+                  data = data.replace(b"libvulkan.so\x00", b"libvkshim.so\x00")
+              zout.writestr(it.filename, data)
+          zout.writestr("lib/arm64-v8a/libvkshim.so", so)
+          zout.close()
+          print("shim masuk ke APK")
+          PY
       - uses: actions/upload-artifact@v4
         with:
-          name: resonanceport
-          path: ${{ env.PROJ }}/build/resonanceport.apk
+          name: resonanceport-shim
+          path: ${{ env.PROJ }}/build/resonanceport-shim.apk
           if-no-files-found: error
