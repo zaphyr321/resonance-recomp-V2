@@ -3,7 +3,7 @@ name: build
 on:
   workflow_dispatch:
   push:
-    branches: [main, diag-v8]
+    branches: [main, diag-v8, shim-dlopen]
 
 permissions:
   contents: read
