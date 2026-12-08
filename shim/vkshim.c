@@ -3,6 +3,7 @@
 // Dibuat otomatis dari daftar impor libnnsdk.so (111 fungsi).
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <link.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -272,6 +273,20 @@ static int safe_name(const char *s) {
 }
 
 // Driver dipilih lewat layar "Driver GPU" (files/gpu_driver/selected + <nama>/meta.json + library).
+// Verifikasi (seperti check() di MH Rise): apakah object yang sudah termuat berasal dari path driver yang dipilih.
+struct vk_loaded_check { const char *want; int found; };
+static int vk_loaded_cb(struct dl_phdr_info *info, size_t size, void *data) {
+    (void)size;
+    struct vk_loaded_check *c = (struct vk_loaded_check *)data;
+    if (info->dlpi_name && strcmp(info->dlpi_name, c->want) == 0) { c->found = 1; return 1; }
+    return 0;
+}
+static int vk_driver_loaded_from(const char *path) {
+    struct vk_loaded_check c = { path, 0 };
+    dl_iterate_phdr(vk_loaded_cb, &c);
+    return c.found;
+}
+
 static void *open_custom_driver(void) {
     Dl_info di;
     if (!dladdr((void *)&open_custom_driver, &di) || !di.dli_fname) return NULL;
@@ -328,6 +343,15 @@ static void *open_custom_driver(void) {
     // Muat langsung library driver dengan path absolut (tanpa adrenotools, yang gagal dengan driver non-Adreno).
     void *h = dlopen(lib_path, RTLD_NOW | RTLD_LOCAL);
     LOGI("driver '%s': dlopen %s -> %p%s%s", sel, lib_path, h, h ? "" : " err=", h ? "" : dlerror());
+    if (h) {
+        if (vk_driver_loaded_from(lib_path)) {
+            LOGI("driver '%s': verifikasi OK, library termuat dari folder driver", sel);
+        } else {
+            LOGI("driver '%s': verifikasi GAGAL, library tidak termuat dari folder driver; pakai driver sistem", sel);
+            dlclose(h);
+            h = NULL;
+        }
+    }
 #endif
     return h;
 }
