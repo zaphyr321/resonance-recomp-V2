@@ -81,7 +81,6 @@ STUB(51, vkCreateFramebuffer)
 STUB(52, vkCreateGraphicsPipelines)
 STUB(53, vkCreateImage)
 STUB(54, vkCreateImageView)
-STUB(55, vkCreateInstance)
 STUB(56, vkCreatePipelineCache)
 STUB(57, vkCreatePipelineLayout)
 STUB(58, vkCreateQueryPool)
@@ -257,6 +256,28 @@ static void missing(void) {
     abort();
 }
 
+// vk_icdGetInstanceProcAddr dari driver kustom. Dengan instance NULL hanya fungsi global yang dikembalikan,
+// jadi fungsi instance/device diisi ulang setelah vkCreateInstance berhasil (lihat vk_resolve_instance).
+typedef void *(*icd_gipa_t)(void *, const char *);
+static icd_gipa_t g_icd;
+
+static void vk_resolve_instance(void *inst) {
+    int n = 0;
+    for (int i = 0; i < N_SYMS; i++) {
+        if (g_tbl[i] != (void *)&missing) continue;
+        void *p = g_icd(inst, k_names[i]);
+        if (p) { g_tbl[i] = p; n++; }
+    }
+    LOGI("vkCreateInstance: %d fungsi di-resolve ulang lewat instance", n);
+}
+
+typedef int (*vkCreateInstance_t)(const void *, const void *, void **);
+__attribute__((visibility("default"))) int vkCreateInstance(const void *ci, const void *alloc, void **out) {
+    int r = ((vkCreateInstance_t)g_tbl[55])(ci, alloc, out);
+    if (r == 0 && out && *out && g_icd) vk_resolve_instance(*out);
+    return r;
+}
+
 #if 1
 static int read_text(const char *path, char *buf, size_t n) {
     FILE *f = fopen(path, "r");
@@ -371,12 +392,15 @@ __attribute__((constructor)) static void vkshim_init(void) {
         h = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
     }
     // Driver kustom (ICD): simbol diambil lewat dlsym, dan vk_icdGetInstanceProcAddr sebagai cadangan.
-    typedef void *(*icd_gipa_t)(void *, const char *);
     icd_gipa_t icd = h ? (icd_gipa_t)dlsym(h, "vk_icdGetInstanceProcAddr") : NULL;
+    g_icd = icd;
     LOGI("vk_icdGetInstanceProcAddr: %s", icd ? "ada" : "tidak ada");
+    int unresolved = 0;
     for (int i = 0; i < N_SYMS; i++) {
         void *p = h ? dlsym(h, k_names[i]) : NULL;
         if (!p && icd) p = icd(NULL, k_names[i]);
         g_tbl[i] = p ? p : (void *)&missing;
+        if (!p) unresolved++;
     }
+    LOGI("tabel Vulkan: %d dari %d belum ada sebelum vkCreateInstance", unresolved, N_SYMS);
 }
