@@ -108,3 +108,5 @@ vkResetFences
 vkUnmapMemory
 vkUpdateDescriptorSets
 vkWaitForFences
+vkCmdSetDepthBias
+vkCmdSetDepthBounds

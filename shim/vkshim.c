@@ -1,6 +1,6 @@
 // vkshim: mengganti libvulkan.so milik sistem untuk libnnsdk.so (game).
 // Fungsi vk* diteruskan ke Vulkan loader yang memakai driver kustom (PanVK) lewat libadrenotools.
-// Dibuat otomatis dari daftar impor libnnsdk.so (111 fungsi).
+// Dibuat otomatis dari daftar impor libnnsdk.so (113 fungsi).
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <link.h>
@@ -14,7 +14,7 @@
 #include <adrenotools/driver.h>
 #endif
 
-#define N_SYMS 111
+#define N_SYMS 113
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "vkshim", __VA_ARGS__)
 
 __attribute__((visibility("hidden"))) void *g_tbl[N_SYMS];
@@ -136,6 +136,8 @@ STUB(107, vkResetFences)
 STUB(108, vkUnmapMemory)
 STUB(109, vkUpdateDescriptorSets)
 STUB(110, vkWaitForFences)
+STUB(111, vkCmdSetDepthBias)
+STUB(112, vkCmdSetDepthBounds)
 
 static const char *const k_names[N_SYMS] = {
     "vkAcquireNextImageKHR",
@@ -248,7 +250,9 @@ static const char *const k_names[N_SYMS] = {
     "vkResetFences",
     "vkUnmapMemory",
     "vkUpdateDescriptorSets",
-    "vkWaitForFences"
+    "vkWaitForFences",
+    "vkCmdSetDepthBias",
+    "vkCmdSetDepthBounds"
 };
 
 static void missing(void) {
