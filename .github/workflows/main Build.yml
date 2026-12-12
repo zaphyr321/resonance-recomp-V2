@@ -278,6 +278,14 @@ jobs:
       - name: Third-party sources
         working-directory: ${{ env.PROJ }}
         run: bash tools/setup.sh
+      - name: Volcar FoldFPMul32 de Eden (diagnostico)
+        working-directory: ${{ env.PROJ }}
+        continue-on-error: true
+        run: |
+          F=third_party/eden/src/shader_recompiler/ir_opt/constant_propagation_pass.cpp
+          echo "=== FoldFPMul32 ==="; grep -n "FoldFPMul32\|^void ConstantPropagation\|^void FoldWhenAllImmediates\|SetFragDepth\|stores_frag_depth" $F
+          awk '/^void FoldFPMul32/,/^}/' $F
+          awk '/^void ConstantPropagation/,0' $F | head -80
       - name: Build APK
         working-directory: ${{ env.PROJ }}
         run: |
