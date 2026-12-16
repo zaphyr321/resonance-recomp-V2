@@ -1970,10 +1970,6 @@ index 1bfd0d8..82659dc 100644
      // no se dibuja igual) y siempre usa el índice de todo unos.
      {
          const VkPrimitiveTopology topology = d.primitive == 7 ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST : vk_topology(d.primitive);
-+        if (topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST) {  // DEPURACIÓN: ¿el juego dibuja puntos? (partículas de brasas en Mali)
-+            static int logged_points = 0;
-+            if (nvn::first_times(logged_points, 6)) NVN_LOG("pipeline con topología de puntos (POINT_LIST)\n");
-+        }
          const bool strip = topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP || topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP ||
                             topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN ||
                             topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY ||
