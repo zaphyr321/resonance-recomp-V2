@@ -23,9 +23,8 @@ jobs:
       - name: Cari folder proyek
         run: |
           S=$(find . -maxdepth 5 -path ./.git -prune -o -name setup.sh -path '*/tools/setup.sh' -print | head -1)
-          [ -n "$S" ] || { echo "tools/setup.sh tidak ditemukan di repo. Isi repo:"; ls -la; exit 1; }
+          [ -n "$S" ] || { echo "tools/setup.sh tidak ditemukan"; exit 1; }
           D=$(dirname "$(dirname "$S")")
-          echo "Folder proyek: $D"
           echo "PROJ=$D" >> "$GITHUB_ENV"
       - uses: actions/setup-java@v4
         with:
@@ -92,5 +91,3 @@ jobs:
           name: resonanceport-shim
           path: ${{ env.PROJ }}/build/resonanceport-shim.apk
           if-no-files-found: error
-
-
