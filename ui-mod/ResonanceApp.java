@@ -14,7 +14,7 @@ public class ResonanceApp extends Application {
             @Override public void onActivityCreated(Activity a, Bundle b) {}
             @Override public void onActivityStarted(Activity a) {}
             @Override public void onActivityResumed(Activity a) {
-                if (!(a instanceof SetupActivity) && a.findViewById(998877) == null) {
+                if (a.findViewById(998877) == null) {
                     VirtualGamepadView pad = new VirtualGamepadView(a);
                     pad.setId(998877);
                     a.addContentView(pad, new ViewGroup.LayoutParams(

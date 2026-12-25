@@ -23,7 +23,7 @@ public class VirtualGamepadView extends View {
     private final Paint pBg = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint pStroke = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint pText = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private boolean visible = true;
+    private boolean visible = false;
 
     private float lx = 0f, ly = 0f;
     private int stickPtr = -1;
