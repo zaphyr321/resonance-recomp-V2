@@ -1,4 +1,4 @@
-﻿package io.github.iamwilmar.resonanceport;
+package io.github.iamwilmar.resonanceport;
 
 import android.app.Activity;
 import android.content.Context;

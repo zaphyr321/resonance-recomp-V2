@@ -1,4 +1,4 @@
-﻿name: Build ResonancePort Mali + PanVK UI
+name: Build ResonancePort Mali + PanVK UI
 
 on:
   workflow_dispatch:

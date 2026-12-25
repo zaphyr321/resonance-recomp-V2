@@ -1,4 +1,4 @@
-﻿// shim/vkshim.c
+// shim/vkshim.c
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <link.h>

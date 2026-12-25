@@ -1,4 +1,4 @@
-﻿cmake_minimum_required(VERSION 3.22)
+cmake_minimum_required(VERSION 3.22)
 project(vkshim C CXX ASM)
 add_library(vkshim SHARED vkshim.c)
 set_target_properties(vkshim PROPERTIES OUTPUT_NAME vkshim)

@@ -1,4 +1,4 @@
-﻿import glob, os, re
+import glob, os, re
 
 def patch_game():
     cands = glob.glob("**/io/github/iamwilmar/resonanceport/Game.java", recursive=True)
