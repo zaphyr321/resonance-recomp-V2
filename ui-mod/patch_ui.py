@@ -1,40 +1,42 @@
-import glob, os, re
+import glob, re
 
 def patch_game():
     cands = glob.glob("**/io/github/iamwilmar/resonanceport/Game.java", recursive=True)
-    if not cands:
-        print("Game.java tidak ditemukan"); return
+    if not cands: return
     p = cands[0]
     s = open(p, encoding="utf-8").read()
-    if "VirtualGamepadView" in s:
-        return
-    # Sisipkan overlay gamepad saat jendela game mendapat fokus pertama kali
-    inject = """
-    @Override
-    public void onWindowFocusChanged(boolean hasFocus) {
-        super.onWindowFocusChanged(hasFocus);
-        if (hasFocus && findViewById(998877) == null) {
-            VirtualGamepadView pad = new VirtualGamepadView(this);
-            pad.setId(998877);
-            addContentView(pad, new android.view.ViewGroup.LayoutParams(
-                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
-                android.view.ViewGroup.LayoutParams.MATCH_PARENT));
-        }
-    }
+    if "VirtualGamepadView" in s: return
+    cb = """
+        registerActivityLifecycleCallbacks(new android.app.Application.ActivityLifecycleCallbacks() {
+            @Override public void onActivityCreated(android.app.Activity a, android.os.Bundle b) {}
+            @Override public void onActivityStarted(android.app.Activity a) {}
+            @Override public void onActivityResumed(android.app.Activity a) {
+                if (a instanceof android.app.NativeActivity && a.findViewById(998877) == null) {
+                    VirtualGamepadView pad = new VirtualGamepadView(a);
+                    pad.setId(998877);
+                    a.addContentView(pad, new android.view.ViewGroup.LayoutParams(
+                        android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                        android.view.ViewGroup.LayoutParams.MATCH_PARENT));
+                }
+            }
+            @Override public void onActivityPaused(android.app.Activity a) {}
+            @Override public void onActivityStopped(android.app.Activity a) {}
+            @Override public void onActivitySaveInstanceState(android.app.Activity a, android.os.Bundle b) {}
+            @Override public void onActivityDestroyed(android.app.Activity a) {}
+        });
 """
-    idx = s.rfind("}")
-    s = s[:idx] + inject + "\n}\n"
+    if re.search(r'super\.onCreate\s*\(\s*\)\s*;', s):
+        s = re.sub(r'(super\.onCreate\s*\(\s*\)\s*;)', r'\1' + cb, s, count=1)
+    else:
+        s = s[:s.rfind("}")] + "\n    @Override public void onCreate() { super.onCreate();" + cb + "    }\n}\n"
     open(p, "w", encoding="utf-8").write(s)
-    print("OK: VirtualGamepadView ditambahkan ke", p)
 
 def patch_setup():
     cands = glob.glob("**/io/github/iamwilmar/resonanceport/SetupActivity.java", recursive=True)
-    if not cands:
-        print("SetupActivity.java tidak ditemukan"); return
+    if not cands: return
     p = cands[0]
     s = open(p, encoding="utf-8").read()
-    if "DriverManager" in s:
-        return
+    if "DriverManager" in s: return
 
     helper = """
     private android.widget.TextView gpuStatusText;
@@ -138,9 +140,7 @@ def patch_setup():
             }).show();
     }
 
-    @Override
-    protected void onActivityResult(int req, int res, android.content.Intent data) {
-        super.onActivityResult(req, res, data);
+    private void handleGpuZipResult(int req, int res, android.content.Intent data) {
         if (req == 7744 && res == RESULT_OK && data != null && data.getData() != null) {
             try {
                 String name = DriverManager.importZip(this, data.getData(), "panvk_custom");
@@ -152,11 +152,20 @@ def patch_setup():
         }
     }
 """
-    s = re.sub(r'(setContentView\s*\([^;]+\);)', r'\1\n        attachGpuDriverCard();', s, count=1)
-    idx = s.rfind("}")
-    s = s[:idx] + helper + "\n}\n"
+    s = re.sub(r'(super\.onCreate\s*\([^;]+\);)', r'\1\n        getWindow().getDecorView().post(() -> attachGpuDriverCard());', s, count=1)
+    if re.search(r'void\s+onActivityResult\s*\(', s):
+        s = re.sub(r'(void\s+onActivityResult\s*\(\s*int\s+(\w+)\s*,\s*int\s+(\w+)\s*,\s*(?:android\.content\.)?Intent\s+(\w+)\s*\)\s*\{)',
+                   r'\1\n        handleGpuZipResult(\2, \3, \4);', s, count=1)
+    else:
+        helper += """
+    @Override
+    protected void onActivityResult(int req, int res, android.content.Intent data) {
+        super.onActivityResult(req, res, data);
+        handleGpuZipResult(req, res, data);
+    }
+"""
+    s = s[:s.rfind("}")] + helper + "\n}\n"
     open(p, "w", encoding="utf-8").write(s)
-    print("OK: Menu Driver GPU ditambahkan ke", p)
 
 patch_game()
 patch_setup()
