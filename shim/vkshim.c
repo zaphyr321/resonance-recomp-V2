@@ -1,23 +1,35 @@
-// vkshim: mengganti libvulkan.so milik sistem untuk libnnsdk.so (game).
-// Fungsi vk* diteruskan ke Vulkan loader yang memakai driver kustom (PanVK) lewat libadrenotools.
-// Dibuat otomatis dari daftar impor libnnsdk.so (113 fungsi).
+﻿// shim/vkshim.c
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <link.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <sys/stat.h>
 #include <android/log.h>
-#if defined(USE_ADRENOTOOLS_OPEN) || defined(USE_ADRENOTOOLS)
-#include <adrenotools/driver.h>
-#endif
 
 #define N_SYMS 113
-#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "vkshim", __VA_ARGS__)
+#define SDCARD_DIR "/sdcard/NieR"
+#define LOG_FILE SDCARD_DIR "/vkshim-log.txt"
+#define OFF_SWITCH SDCARD_DIR "/no_custom_driver"
 
 __attribute__((visibility("hidden"))) void *g_tbl[N_SYMS];
+
+static void vkshim_log(const char *fmt, ...) {
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    __android_log_print(ANDROID_LOG_INFO, "vkshim", "%s", buf);
+    FILE *f = fopen(LOG_FILE, "a");
+    if (f) {
+        fprintf(f, "%s\n", buf);
+        fclose(f);
+    }
+}
 
 #define STUB(i, name) \
     __attribute__((naked, visibility("default"))) void name(void) { \
@@ -138,130 +150,52 @@ STUB(109, vkUpdateDescriptorSets)
 STUB(110, vkWaitForFences)
 STUB(111, vkCmdSetDepthBias)
 STUB(112, vkCmdSetDepthBounds)
-
 static const char *const k_names[N_SYMS] = {
-    "vkAcquireNextImageKHR",
-    "vkAllocateCommandBuffers",
-    "vkAllocateDescriptorSets",
-    "vkAllocateMemory",
-    "vkBeginCommandBuffer",
-    "vkBindBufferMemory",
-    "vkBindImageMemory",
-    "vkCmdBeginQuery",
-    "vkCmdBeginRenderPass",
-    "vkCmdBindDescriptorSets",
-    "vkCmdBindIndexBuffer",
-    "vkCmdBindPipeline",
-    "vkCmdBindVertexBuffers",
-    "vkCmdBlitImage",
-    "vkCmdClearAttachments",
-    "vkCmdClearColorImage",
-    "vkCmdClearDepthStencilImage",
-    "vkCmdCopyBuffer",
-    "vkCmdCopyBufferToImage",
-    "vkCmdCopyImage",
-    "vkCmdCopyImageToBuffer",
-    "vkCmdCopyQueryPoolResults",
-    "vkCmdDispatch",
-    "vkCmdDispatchIndirect",
-    "vkCmdDraw",
-    "vkCmdDrawIndexed",
-    "vkCmdDrawIndexedIndirect",
-    "vkCmdDrawIndirect",
-    "vkCmdEndQuery",
-    "vkCmdEndRenderPass",
-    "vkCmdFillBuffer",
-    "vkCmdPipelineBarrier",
-    "vkCmdPushConstants",
-    "vkCmdResetQueryPool",
-    "vkCmdResolveImage",
-    "vkCmdSetBlendConstants",
-    "vkCmdSetScissor",
-    "vkCmdSetStencilCompareMask",
-    "vkCmdSetStencilReference",
-    "vkCmdSetStencilWriteMask",
-    "vkCmdSetViewport",
-    "vkCmdWriteTimestamp",
-    "vkCreateAndroidSurfaceKHR",
-    "vkCreateBuffer",
-    "vkCreateBufferView",
-    "vkCreateCommandPool",
-    "vkCreateComputePipelines",
-    "vkCreateDescriptorPool",
-    "vkCreateDescriptorSetLayout",
-    "vkCreateDevice",
-    "vkCreateFence",
-    "vkCreateFramebuffer",
-    "vkCreateGraphicsPipelines",
-    "vkCreateImage",
-    "vkCreateImageView",
-    "vkCreateInstance",
-    "vkCreatePipelineCache",
-    "vkCreatePipelineLayout",
-    "vkCreateQueryPool",
-    "vkCreateRenderPass",
-    "vkCreateSampler",
-    "vkCreateSemaphore",
-    "vkCreateShaderModule",
-    "vkCreateSwapchainKHR",
-    "vkDestroyBuffer",
-    "vkDestroyBufferView",
-    "vkDestroyDescriptorPool",
-    "vkDestroyDescriptorSetLayout",
-    "vkDestroyFramebuffer",
-    "vkDestroyImage",
-    "vkDestroyImageView",
-    "vkDestroyPipeline",
-    "vkDestroyPipelineCache",
-    "vkDestroyPipelineLayout",
-    "vkDestroySampler",
-    "vkDestroyShaderModule",
-    "vkDestroySurfaceKHR",
-    "vkDestroySwapchainKHR",
-    "vkEndCommandBuffer",
-    "vkEnumerateDeviceExtensionProperties",
-    "vkEnumeratePhysicalDevices",
-    "vkFreeMemory",
-    "vkGetBufferMemoryRequirements",
-    "vkGetDeviceProcAddr",
-    "vkGetDeviceQueue",
-    "vkGetFenceStatus",
-    "vkGetImageMemoryRequirements",
-    "vkGetPhysicalDeviceFeatures",
-    "vkGetPhysicalDeviceFeatures2",
-    "vkGetPhysicalDeviceFormatProperties",
-    "vkGetPhysicalDeviceMemoryProperties",
-    "vkGetPhysicalDeviceProperties",
-    "vkGetPhysicalDeviceProperties2",
-    "vkGetPhysicalDeviceQueueFamilyProperties",
-    "vkGetPhysicalDeviceSurfaceCapabilitiesKHR",
-    "vkGetPhysicalDeviceSurfaceFormatsKHR",
-    "vkGetPipelineCacheData",
-    "vkGetQueryPoolResults",
-    "vkGetSwapchainImagesKHR",
-    "vkInvalidateMappedMemoryRanges",
-    "vkMapMemory",
-    "vkMergePipelineCaches",
-    "vkQueuePresentKHR",
-    "vkQueueSubmit",
-    "vkQueueWaitIdle",
-    "vkResetCommandBuffer",
-    "vkResetDescriptorPool",
-    "vkResetFences",
-    "vkUnmapMemory",
-    "vkUpdateDescriptorSets",
-    "vkWaitForFences",
-    "vkCmdSetDepthBias",
-    "vkCmdSetDepthBounds"
+    "vkAcquireNextImageKHR", "vkAllocateCommandBuffers", "vkAllocateDescriptorSets",
+    "vkAllocateMemory", "vkBeginCommandBuffer", "vkBindBufferMemory",
+    "vkBindImageMemory", "vkCmdBeginQuery", "vkCmdBeginRenderPass",
+    "vkCmdBindDescriptorSets", "vkCmdBindIndexBuffer", "vkCmdBindPipeline",
+    "vkCmdBindVertexBuffers", "vkCmdBlitImage", "vkCmdClearAttachments",
+    "vkCmdClearColorImage", "vkCmdClearDepthStencilImage", "vkCmdCopyBuffer",
+    "vkCmdCopyBufferToImage", "vkCmdCopyImage", "vkCmdCopyImageToBuffer",
+    "vkCmdCopyQueryPoolResults", "vkCmdDispatch", "vkCmdDispatchIndirect",
+    "vkCmdDraw", "vkCmdDrawIndexed", "vkCmdDrawIndexedIndirect",
+    "vkCmdDrawIndirect", "vkCmdEndQuery", "vkCmdEndRenderPass",
+    "vkCmdFillBuffer", "vkCmdPipelineBarrier", "vkCmdPushConstants",
+    "vkCmdResetQueryPool", "vkCmdResolveImage", "vkCmdSetBlendConstants",
+    "vkCmdSetScissor", "vkCmdSetStencilCompareMask", "vkCmdSetStencilReference",
+    "vkCmdSetStencilWriteMask", "vkCmdSetViewport", "vkCmdWriteTimestamp",
+    "vkCreateAndroidSurfaceKHR", "vkCreateBuffer", "vkCreateBufferView",
+    "vkCreateCommandPool", "vkCreateComputePipelines", "vkCreateDescriptorPool",
+    "vkCreateDescriptorSetLayout", "vkCreateDevice", "vkCreateFence",
+    "vkCreateFramebuffer", "vkCreateGraphicsPipelines", "vkCreateImage",
+    "vkCreateImageView", "vkCreateInstance", "vkCreatePipelineCache",
+    "vkCreatePipelineLayout", "vkCreateQueryPool", "vkCreateRenderPass",
+    "vkCreateSampler", "vkCreateSemaphore", "vkCreateShaderModule",
+    "vkCreateSwapchainKHR", "vkDestroyBuffer", "vkDestroyBufferView",
+    "vkDestroyDescriptorPool", "vkDestroyDescriptorSetLayout", "vkDestroyFramebuffer",
+    "vkDestroyImage", "vkDestroyImageView", "vkDestroyPipeline",
+    "vkDestroyPipelineCache", "vkDestroyPipelineLayout", "vkDestroySampler",
+    "vkDestroyShaderModule", "vkDestroySurfaceKHR", "vkDestroySwapchainKHR",
+    "vkEndCommandBuffer", "vkEnumerateDeviceExtensionProperties", "vkEnumeratePhysicalDevices",
+    "vkFreeMemory", "vkGetBufferMemoryRequirements", "vkGetDeviceProcAddr",
+    "vkGetDeviceQueue", "vkGetFenceStatus", "vkGetImageMemoryRequirements",
+    "vkGetPhysicalDeviceFeatures", "vkGetPhysicalDeviceFeatures2", "vkGetPhysicalDeviceFormatProperties",
+    "vkGetPhysicalDeviceMemoryProperties", "vkGetPhysicalDeviceProperties", "vkGetPhysicalDeviceProperties2",
+    "vkGetPhysicalDeviceQueueFamilyProperties", "vkGetPhysicalDeviceSurfaceCapabilitiesKHR", "vkGetPhysicalDeviceSurfaceFormatsKHR",
+    "vkGetPipelineCacheData", "vkGetQueryPoolResults", "vkGetSwapchainImagesKHR",
+    "vkInvalidateMappedMemoryRanges", "vkMapMemory", "vkMergePipelineCaches",
+    "vkQueuePresentKHR", "vkQueueSubmit", "vkQueueWaitIdle",
+    "vkResetCommandBuffer", "vkResetDescriptorPool", "vkResetFences",
+    "vkUnmapMemory", "vkUpdateDescriptorSets", "vkWaitForFences",
+    "vkCmdSetDepthBias", "vkCmdSetDepthBounds"
 };
 
 static void missing(void) {
-    LOGI("fungsi Vulkan tidak ditemukan");
+    vkshim_log("ERROR: fungsi Vulkan tidak ditemukan saat dipanggil");
     abort();
 }
 
-// vk_icdGetInstanceProcAddr dari driver kustom. Dengan instance NULL hanya fungsi global yang dikembalikan,
-// jadi fungsi instance/device diisi ulang setelah vkCreateInstance berhasil (lihat vk_resolve_instance).
 typedef void *(*icd_gipa_t)(void *, const char *);
 static icd_gipa_t g_icd;
 
@@ -272,7 +206,7 @@ static void vk_resolve_instance(void *inst) {
         void *p = g_icd(inst, k_names[i]);
         if (p) { g_tbl[i] = p; n++; }
     }
-    LOGI("vkCreateInstance: %d fungsi di-resolve ulang lewat instance", n);
+    vkshim_log("vkCreateInstance: %d fungsi di-resolve ulang lewat instance", n);
 }
 
 typedef int (*vkCreateInstance_t)(const void *, const void *, void **);
@@ -281,8 +215,6 @@ __attribute__((visibility("default"))) int vkCreateInstance(const void *ci, cons
     if (r == 0 && out && *out && g_icd) vk_resolve_instance(*out);
     return r;
 }
-
-#if 1
 static int read_text(const char *path, char *buf, size_t n) {
     FILE *f = fopen(path, "r");
     if (!f) return 0;
@@ -293,34 +225,51 @@ static int read_text(const char *path, char *buf, size_t n) {
     return (int)r;
 }
 
+static int copy_file(const char *src, const char *dst) {
+    FILE *in = fopen(src, "rb");
+    if (!in) return -1;
+    FILE *out = fopen(dst, "wb");
+    if (!out) { fclose(in); return -1; }
+    static char buf[1 << 16];
+    size_t n;
+    int ok = 1;
+    while ((n = fread(buf, 1, sizeof buf, in)) > 0)
+        if (fwrite(buf, 1, n, out) != n) { ok = 0; break; }
+    fclose(in);
+    if (fclose(out) != 0) ok = 0;
+    return ok ? 0 : -1;
+}
+
 static int safe_name(const char *s) {
     return s[0] && s[0] != '.' && !strchr(s, '/') && !strchr(s, '\\');
 }
 
-// Driver dipilih lewat layar "Driver GPU" (files/gpu_driver/selected + <nama>/meta.json + library).
-// Verifikasi (seperti check() di MH Rise): apakah object yang sudah termuat berasal dari path driver yang dipilih.
-struct vk_loaded_check { const char *want; int found; };
-static int vk_loaded_cb(struct dl_phdr_info *info, size_t size, void *data) {
-    (void)size;
-    struct vk_loaded_check *c = (struct vk_loaded_check *)data;
-    if (info->dlpi_name && strcmp(info->dlpi_name, c->want) == 0) { c->found = 1; return 1; }
-    return 0;
-}
-static int vk_driver_loaded_from(const char *path) {
-    struct vk_loaded_check c = { path, 0 };
-    dl_iterate_phdr(vk_loaded_cb, &c);
-    return c.found;
+static void sync_from_sdcard(const char *root) {
+    char sd_sel[512], app_sel[512], sel[256];
+    snprintf(sd_sel, sizeof sd_sel, "%s/gpu_driver/selected", SDCARD_DIR);
+    snprintf(app_sel, sizeof app_sel, "%s/selected", root);
+
+    if (access(app_sel, R_OK) != 0 && read_text(sd_sel, sel, sizeof sel) && safe_name(sel)) {
+        mkdir(root, 0700);
+        copy_file(sd_sel, app_sel);
+        char sd_dir[600], app_dir[600], sfile[700], dfile[700];
+        snprintf(sd_dir, sizeof sd_dir, "%s/gpu_driver/%s", SDCARD_DIR, sel);
+        snprintf(app_dir, sizeof app_dir, "%s/%s", root, sel);
+        mkdir(app_dir, 0700);
+
+        snprintf(sfile, sizeof sfile, "%s/meta.json", sd_dir);
+        snprintf(dfile, sizeof dfile, "%s/meta.json", app_dir);
+        if (access(sfile, R_OK) == 0) copy_file(sfile, dfile);
+
+        snprintf(sfile, sizeof sfile, "%s/libvulkan_panfrost.so", sd_dir);
+        snprintf(dfile, sizeof dfile, "%s/libvulkan_panfrost.so", app_dir);
+        if (access(sfile, R_OK) == 0 && copy_file(sfile, dfile) == 0) {
+            vkshim_log("auto-sync: menyalin %s -> %s", sfile, dfile);
+        }
+    }
 }
 
 static void *open_custom_driver(void) {
-    Dl_info di;
-    if (!dladdr((void *)&open_custom_driver, &di) || !di.dli_fname) return NULL;
-    char libdir[512];
-    snprintf(libdir, sizeof libdir, "%s", di.dli_fname);
-    char *slash = strrchr(libdir, '/');
-    if (!slash) return NULL;
-    *slash = 0;
-
     char pkg[256] = {0};
     FILE *f = fopen("/proc/self/cmdline", "r");
     if (f) { fread(pkg, 1, sizeof pkg - 1, f); fclose(f); }
@@ -328,79 +277,60 @@ static void *open_custom_driver(void) {
 
     char root[600], path[900], sel[256];
     snprintf(root, sizeof root, "/data/data/%s/files/gpu_driver", pkg);
+    sync_from_sdcard(root);
+
     snprintf(path, sizeof path, "%s/selected", root);
     if (!read_text(path, sel, sizeof sel) || !safe_name(sel)) {
-        LOGI("tidak ada driver dipilih: driver sistem");
+        vkshim_log("tidak ada driver dipilih di %s: pakai driver sistem", path);
         return NULL;
     }
-    char ddir[900], meta[8192], lib[256] = {0};
+
+    char ddir[900], meta[8192], lib[256] = "libvulkan_panfrost.so";
     snprintf(ddir, sizeof ddir, "%s/%s", root, sel);
     snprintf(path, sizeof path, "%s/meta.json", ddir);
-    if (!read_text(path, meta, sizeof meta)) { LOGI("meta.json tidak terbaca: %s", path); return NULL; }
-    char *k = strstr(meta, "\"libraryName\"");
-    if (k) {
-        k = strchr(k + 13, ':');
-        if (k) k = strchr(k, '"');
+    if (read_text(path, meta, sizeof meta)) {
+        char *k = strstr(meta, "\"libraryName\"");
         if (k) {
-            k++;
-            char *e = strchr(k, '"');
-            if (e && (size_t)(e - k) < sizeof lib) { memcpy(lib, k, e - k); lib[e - k] = 0; }
+            k = strchr(k + 13, ':');
+            if (k) k = strchr(k, '"');
+            if (k) {
+                k++;
+                char *e = strchr(k, '"');
+                if (e && (size_t)(e - k) < sizeof lib) { memcpy(lib, k, e - k); lib[e - k] = 0; }
+            }
         }
     }
-    if (!safe_name(lib)) { LOGI("libraryName tidak valid"); return NULL; }
-    snprintf(path, sizeof path, "%s/%s", ddir, lib);
-    if (access(path, R_OK) != 0) { LOGI("library driver tidak ada: %s", path); return NULL; }
-
-    char tmp[600], parent[600];
-    snprintf(parent, sizeof parent, "/data/data/%s/cache", pkg);
-    snprintf(tmp, sizeof tmp, "%s/adrenotools/", parent);
-    mkdir(parent, 0700);
-    mkdir(tmp, 0700);
-    strncat(ddir, "/", sizeof ddir - strlen(ddir) - 1);
 
     char lib_path[1024];
-    snprintf(lib_path, sizeof lib_path, "%s%s", ddir, lib);  // ddir ya termina en '/'
-#if defined(USE_ADRENOTOOLS_OPEN) || defined(USE_ADRENOTOOLS)
-    void *h = adrenotools_open_libvulkan(RTLD_NOW, ADRENOTOOLS_DRIVER_CUSTOM, tmp, libdir,
-                                         ddir, lib, NULL, NULL);
-    LOGI("driver '%s' (%s): adrenotools_open_libvulkan -> %p", sel, lib, h);
-#else
-    // Muat langsung library driver dengan path absolut (tanpa adrenotools, yang gagal dengan driver non-Adreno).
-    void *h = dlopen(lib_path, RTLD_NOW | RTLD_LOCAL);
-    LOGI("driver '%s': dlopen %s -> %p%s%s", sel, lib_path, h, h ? "" : " err=", h ? "" : dlerror());
-    if (h) {
-        if (vk_driver_loaded_from(lib_path)) {
-            LOGI("driver '%s': verifikasi OK, library termuat dari folder driver", sel);
-        } else {
-            LOGI("driver '%s': verifikasi GAGAL, library tidak termuat dari folder driver; pakai driver sistem", sel);
-            dlclose(h);
-            h = NULL;
-        }
+    snprintf(lib_path, sizeof lib_path, "%s/%s", ddir, lib);
+    if (access(lib_path, R_OK) != 0) {
+        vkshim_log("library driver tidak ditemukan: %s", lib_path);
+        return NULL;
     }
-#endif
+
+    void *h = dlopen(lib_path, RTLD_NOW | RTLD_LOCAL);
+    vkshim_log("driver '%s': dlopen %s -> %p%s%s", sel, lib_path, h, h ? "" : " err=", h ? "" : dlerror());
     return h;
 }
-#endif
-
-// Saklar: buat file ini untuk MEMATIKAN driver kustom (hapus file = driver kustom hidup).
-#define OFF_SWITCH "/sdcard/NieR/no_custom_driver"
 
 __attribute__((constructor)) static void vkshim_init(void) {
+    vkshim_log("---- vkshim init (PanVK direct dlopen) ----");
     void *h = NULL;
     if (access(OFF_SWITCH, F_OK) == 0)
-        LOGI("saklar OFF ditemukan (%s): driver kustom dimatikan", OFF_SWITCH);
+        vkshim_log("saklar OFF ditemukan (%s): driver kustom dimatikan", OFF_SWITCH);
     else
         h = open_custom_driver();
+
     if (!h) {
-        LOGI("memakai libvulkan.so bawaan sistem");
+        vkshim_log("memakai libvulkan.so bawaan sistem");
         h = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
     }
-    // Driver kustom lewat adrenotools mengembalikan handle libvulkan.so (pakai vkGetInstanceProcAddr),
-    // sedangkan ICD langsung memakai vk_icdGetInstanceProcAddr.
+
     icd_gipa_t icd = h ? (icd_gipa_t)dlsym(h, "vk_icdGetInstanceProcAddr") : NULL;
     if (!icd && h) icd = (icd_gipa_t)dlsym(h, "vkGetInstanceProcAddr");
     g_icd = icd;
-    LOGI("vkGetInstanceProcAddr / vk_icdGetInstanceProcAddr: %s", icd ? "ada" : "tidak ada");
+    vkshim_log("GIPA entrypoint: %s", icd ? "ditemukan" : "TIDAK ADA");
+
     int unresolved = 0;
     for (int i = 0; i < N_SYMS; i++) {
         void *p = h ? dlsym(h, k_names[i]) : NULL;
@@ -408,5 +338,5 @@ __attribute__((constructor)) static void vkshim_init(void) {
         g_tbl[i] = p ? p : (void *)&missing;
         if (!p) unresolved++;
     }
-    LOGI("tabel Vulkan: %d dari %d belum ada sebelum vkCreateInstance", unresolved, N_SYMS);
+    vkshim_log("tabel Vulkan: %d dari %d belum terisi sebelum vkCreateInstance", unresolved, N_SYMS);
 }

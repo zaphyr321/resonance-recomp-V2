@@ -1,0 +1,96 @@
+﻿name: Build ResonancePort Mali + PanVK UI
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, diag-v8, shim-dlopen]
+
+permissions:
+  contents: read
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ekstrak zip source (kalau ada)
+        run: |
+          mkdir -p extracted
+          find . -maxdepth 1 -iname '*mali-ready*.zip' -print0 | sort -z | tail -z -n 1 | while IFS= read -r -d '' Z; do
+            echo "Ekstrak: $Z"
+            unzip -q -o "$Z" -d extracted
+          done
+      - name: Cari folder proyek
+        run: |
+          S=$(find . -maxdepth 5 -path ./.git -prune -o -name setup.sh -path '*/tools/setup.sh' -print | head -1)
+          [ -n "$S" ] || { echo "tools/setup.sh tidak ditemukan di repo. Isi repo:"; ls -la; exit 1; }
+          D=$(dirname "$(dirname "$S")")
+          echo "Folder proyek: $D"
+          echo "PROJ=$D" >> "$GITHUB_ENV"
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Android SDK packages
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "ndk;28.2.13676358" "build-tools;35.0.0" "platforms;android-33" > /dev/null
+      - name: Third-party sources
+        working-directory: ${{ env.PROJ }}
+        run: bash tools/setup.sh
+      - name: Pasang UI Driver GPU & Controller Overlay
+        working-directory: ${{ env.PROJ }}
+        run: |
+          PKG_DIR=$(find android/java -type d -name resonanceport | head -1)
+          [ -n "$PKG_DIR" ] || { echo "Folder paket Java tidak ditemukan"; exit 1; }
+          cp "$GITHUB_WORKSPACE/ui-mod/DriverManager.java" "$PKG_DIR/"
+          cp "$GITHUB_WORKSPACE/ui-mod/VirtualGamepadView.java" "$PKG_DIR/"
+          python3 "$GITHUB_WORKSPACE/ui-mod/patch_ui.py"
+      - name: Build APK
+        working-directory: ${{ env.PROJ }}
+        run: bash tools/build_apk.sh
+      - name: Shim libvkshim (swap libvulkan.so -> libvkshim.so)
+        working-directory: ${{ env.PROJ }}
+        run: |
+          NDK="$ANDROID_HOME/ndk/28.2.13676358"
+          BT="$ANDROID_HOME/build-tools/35.0.0"
+          cmake -S "$GITHUB_WORKSPACE/shim" -B "$GITHUB_WORKSPACE/shim-build" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_NDK="$NDK" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-30
+          cmake --build "$GITHUB_WORKSPACE/shim-build" -j"$(nproc)"
+          python3 - <<'PY'
+          import os, zipfile
+          zin = zipfile.ZipFile("build/resonanceport.apk")
+          zout = zipfile.ZipFile("build/resonanceport-shim-unsigned.apk", "w")
+          for it in zin.infolist():
+              if it.filename.startswith("META-INF/"):
+                  continue
+              data = zin.read(it.filename)
+              if it.filename == "lib/arm64-v8a/libnnsdk.so":
+                  n = data.count(b"libvulkan.so\x00")
+                  assert n == 1, n
+                  data = data.replace(b"libvulkan.so\x00", b"libvkshim.so\x00")
+              zi = zipfile.ZipInfo(it.filename, date_time=it.date_time)
+              zi.compress_type = it.compress_type
+              zi.external_attr = it.external_attr
+              zout.writestr(zi, data)
+          lib_path = os.path.join(os.environ["GITHUB_WORKSPACE"], "shim-build", "libvkshim.so")
+          assert os.path.exists(lib_path), "libvkshim.so missing"
+          zout.writestr("lib/arm64-v8a/libvkshim.so", open(lib_path, "rb").read(), compress_type=zipfile.ZIP_DEFLATED)
+          zout.close()
+          PY
+          "$BT/zipalign" -f -p 4 build/resonanceport-shim-unsigned.apk build/resonanceport-shim-aligned.apk
+          "$BT/apksigner" sign --ks "$HOME/.android/debug.keystore" --ks-pass pass:android --key-pass pass:android \
+            --out build/resonanceport-shim.apk build/resonanceport-shim-aligned.apk
+          "$BT/apksigner" verify --verbose build/resonanceport-shim.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: resonanceport-shim
+          path: ${{ env.PROJ }}/build/resonanceport-shim.apk
+          if-no-files-found: error
+
+
