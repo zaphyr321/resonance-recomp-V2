@@ -10,7 +10,7 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <android/log.h>
-#ifdef USE_ADRENOTOOLS_OPEN
+#if defined(USE_ADRENOTOOLS_OPEN) || defined(USE_ADRENOTOOLS)
 #include <adrenotools/driver.h>
 #endif
 
@@ -360,7 +360,7 @@ static void *open_custom_driver(void) {
 
     char lib_path[1024];
     snprintf(lib_path, sizeof lib_path, "%s%s", ddir, lib);  // ddir ya termina en '/'
-#ifdef USE_ADRENOTOOLS_OPEN
+#if defined(USE_ADRENOTOOLS_OPEN) || defined(USE_ADRENOTOOLS)
     void *h = adrenotools_open_libvulkan(RTLD_NOW, ADRENOTOOLS_DRIVER_CUSTOM, tmp, libdir,
                                          ddir, lib, NULL, NULL);
     LOGI("driver '%s' (%s): adrenotools_open_libvulkan -> %p", sel, lib, h);
@@ -395,10 +395,12 @@ __attribute__((constructor)) static void vkshim_init(void) {
         LOGI("memakai libvulkan.so bawaan sistem");
         h = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
     }
-    // Driver kustom (ICD): simbol diambil lewat dlsym, dan vk_icdGetInstanceProcAddr sebagai cadangan.
+    // Driver kustom lewat adrenotools mengembalikan handle libvulkan.so (pakai vkGetInstanceProcAddr),
+    // sedangkan ICD langsung memakai vk_icdGetInstanceProcAddr.
     icd_gipa_t icd = h ? (icd_gipa_t)dlsym(h, "vk_icdGetInstanceProcAddr") : NULL;
+    if (!icd && h) icd = (icd_gipa_t)dlsym(h, "vkGetInstanceProcAddr");
     g_icd = icd;
-    LOGI("vk_icdGetInstanceProcAddr: %s", icd ? "ada" : "tidak ada");
+    LOGI("vkGetInstanceProcAddr / vk_icdGetInstanceProcAddr: %s", icd ? "ada" : "tidak ada");
     int unresolved = 0;
     for (int i = 0; i < N_SYMS; i++) {
         void *p = h ? dlsym(h, k_names[i]) : NULL;

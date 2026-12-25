@@ -10,6 +10,6 @@ target_link_libraries(vkshim log dl)
 
 if(ADRENOTOOLS_DIR)
   add_subdirectory(${ADRENOTOOLS_DIR} adrenotools)
-  target_compile_definitions(vkshim PRIVATE USE_ADRENOTOOLS=1)
+  target_compile_definitions(vkshim PRIVATE USE_ADRENOTOOLS=1 USE_ADRENOTOOLS_OPEN=1)
   target_link_libraries(vkshim adrenotools)
 endif()

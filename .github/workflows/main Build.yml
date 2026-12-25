@@ -308,14 +308,24 @@ jobs:
       - name: Shim libvkshim (swap libvulkan.so -> libvkshim.so)
         working-directory: ${{ env.PROJ }}
         run: |
-          NDKBIN="$ANDROID_HOME/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          "$NDKBIN/aarch64-linux-android21-clang" -shared -fPIC -O2 -Wall \
-            -o libvkshim.so "$GITHUB_WORKSPACE/shim/vkshim.c" -llog -ldl
+          NDK="$ANDROID_HOME/ndk/28.2.13676358"
+          BT="$ANDROID_HOME/build-tools/35.0.0"
+          if [ ! -d "$GITHUB_WORKSPACE/adrenotools/.git" ]; then
+            git clone --recursive --depth 1 https://github.com/bylaws/libadrenotools "$GITHUB_WORKSPACE/adrenotools"
+          fi
+          cmake -S "$GITHUB_WORKSPACE/shim" -B "$GITHUB_WORKSPACE/shim-build" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_NDK="$NDK" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-30 \
+            -DANDROID_STL=c++_static \
+            -DADRENOTOOLS_DIR="$GITHUB_WORKSPACE/adrenotools"
+          cmake --build "$GITHUB_WORKSPACE/shim-build" -j"$(nproc)"
           python3 - <<'PY'
-          import zipfile
-          so = open("libvkshim.so", "rb").read()
+          import glob, os, zipfile
           zin = zipfile.ZipFile("build/resonanceport.apk")
-          zout = zipfile.ZipFile("build/resonanceport-shim.apk", "w", zipfile.ZIP_DEFLATED)
+          zout = zipfile.ZipFile("build/resonanceport-shim-unsigned.apk", "w", zipfile.ZIP_DEFLATED)
           for it in zin.infolist():
               data = zin.read(it.filename)
               if it.filename == "lib/arm64-v8a/libnnsdk.so":
@@ -323,10 +333,18 @@ jobs:
                   assert n == 1, n
                   data = data.replace(b"libvulkan.so\x00", b"libvkshim.so\x00")
               zout.writestr(it.filename, data)
-          zout.writestr("lib/arm64-v8a/libvkshim.so", so)
+          build_dir = os.path.join(os.environ["GITHUB_WORKSPACE"], "shim-build")
+          sos = sorted(glob.glob(os.path.join(build_dir, "**", "*.so"), recursive=True))
+          assert any(os.path.basename(p) == "libvkshim.so" for p in sos), f"libvkshim.so missing in {sos}"
+          for p in sos:
+              name = os.path.basename(p)
+              zout.writestr(f"lib/arm64-v8a/{name}", open(p, "rb").read())
+              print(f"masuk ke APK: lib/arm64-v8a/{name}")
           zout.close()
-          print("shim masuk ke APK")
           PY
+          "$BT/zipalign" -f -p 4 build/resonanceport-shim-unsigned.apk build/resonanceport-shim-aligned.apk
+          "$BT/apksigner" sign --ks "$HOME/.android/debug.keystore" --ks-pass pass:android --key-pass pass:android \
+            --out build/resonanceport-shim.apk build/resonanceport-shim-aligned.apk
       - uses: actions/upload-artifact@v4
         with:
           name: resonanceport-shim
