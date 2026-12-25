@@ -1,34 +1,15 @@
 import glob, re
 
-def patch_game():
-    cands = glob.glob("**/io/github/iamwilmar/resonanceport/Game.java", recursive=True)
+def patch_manifest():
+    cands = glob.glob("**/AndroidManifest.xml", recursive=True)
     if not cands: return
     p = cands[0]
     s = open(p, encoding="utf-8").read()
-    if "VirtualGamepadView" in s: return
-    cb = """
-        registerActivityLifecycleCallbacks(new android.app.Application.ActivityLifecycleCallbacks() {
-            @Override public void onActivityCreated(android.app.Activity a, android.os.Bundle b) {}
-            @Override public void onActivityStarted(android.app.Activity a) {}
-            @Override public void onActivityResumed(android.app.Activity a) {
-                if (a instanceof android.app.NativeActivity && a.findViewById(998877) == null) {
-                    VirtualGamepadView pad = new VirtualGamepadView(a);
-                    pad.setId(998877);
-                    a.addContentView(pad, new android.view.ViewGroup.LayoutParams(
-                        android.view.ViewGroup.LayoutParams.MATCH_PARENT,
-                        android.view.ViewGroup.LayoutParams.MATCH_PARENT));
-                }
-            }
-            @Override public void onActivityPaused(android.app.Activity a) {}
-            @Override public void onActivityStopped(android.app.Activity a) {}
-            @Override public void onActivitySaveInstanceState(android.app.Activity a, android.os.Bundle b) {}
-            @Override public void onActivityDestroyed(android.app.Activity a) {}
-        });
-"""
-    if re.search(r'super\.onCreate\s*\(\s*\)\s*;', s):
-        s = re.sub(r'(super\.onCreate\s*\(\s*\)\s*;)', r'\1' + cb, s, count=1)
+    if "ResonanceApp" in s: return
+    if re.search(r'<application\b[^>]*android:name=', s):
+        s = re.sub(r'(<application\b[^>]*android:name=")[^"]+(")', r'\1.ResonanceApp\2', s, count=1)
     else:
-        s = s[:s.rfind("}")] + "\n    @Override public void onCreate() { super.onCreate();" + cb + "    }\n}\n"
+        s = re.sub(r'<application\b', '<application android:name=".ResonanceApp"', s, count=1)
     open(p, "w", encoding="utf-8").write(s)
 
 def patch_setup():
@@ -167,5 +148,5 @@ def patch_setup():
     s = s[:s.rfind("}")] + helper + "\n}\n"
     open(p, "w", encoding="utf-8").write(s)
 
-patch_game()
+patch_manifest()
 patch_setup()
